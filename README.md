@@ -85,6 +85,16 @@ The input consists of six files. The files are
 * `rating` - Resulting rating class
 * `valuation` - Valuation of the exposure given the rating class.
 
+## Benchmarks and tests
+`benches/simulate_benchmark.rs` runs `Portfolio::simulate` end to end on deterministic synthetic portfolios
+(see `credit_portfolio_model::synthetic`). `tests/regression.rs` checks that the optimized simulation reproduces
+a straightforward borrower-by-borrower implementation of the factor model bit for bit for a fixed seed.
+
+```sh
+cargo test --release
+cargo bench --bench simulate_benchmark
+```
+
 ## Documentation
 
 Full API documentation is available on [docs.rs](https://docs.rs/credit_portfolio_model).
