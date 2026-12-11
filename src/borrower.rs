@@ -119,6 +119,36 @@ impl Borrower {
         self.losses.get(*index).expect("Value not in range")
     }
 
+    /// Risk factor weights `\phi` of the borrower
+    pub fn risk_factor_weights(&self) -> &Array1<f64> {
+        &self.risk_factor_weights
+    }
+
+    /// Norm `\sqrt{\phi^T\Sigma\phi}` (NaN until [`Borrower::set_norm`] was called)
+    pub fn norm(&self) -> f64 {
+        self.norm
+    }
+
+    /// Dependency on the systematic factor
+    pub fn rho(&self) -> f64 {
+        self.rho
+    }
+
+    /// Dependency on the risk group
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
+    /// Migration thresholds (one less than the number of rating classes)
+    pub fn thresholds(&self) -> &[f64] {
+        &self.c_mig
+    }
+
+    /// Losses for all rating classes
+    pub fn losses(&self) -> &Array1<f64> {
+        &self.losses
+    }
+
     /// Calculate loss (analytically `EL=\sum_i{p_i\cdot l_i}`
     pub fn expected_loss(&self) -> f64 {
         self.p_mig.iter().zip(self.losses.iter()).map(|(p, l)| p * l).sum()

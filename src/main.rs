@@ -24,10 +24,7 @@ use ndarray::Array2;
 use statrs::statistics::{Data, Distribution, Median, OrderStatistics};
 use chrono::Local;
 
-mod portfolio;
-mod risk_group;
-mod borrower;
-mod exposure;
+use credit_portfolio_model::{borrower, exposure, portfolio, risk_group};
 
 // Arguments
 #[derive(Parser, Debug)]
