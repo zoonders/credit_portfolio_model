@@ -48,7 +48,18 @@ The crate comes with a binary that reads csv-data with the portfolio information
 Besides, Mean and quantile information of the loss distribution is provided on stdout.
 
 ```sh
-credit_portfolio_model --input /path/to/read/input/csv/files/from --output /path/to/store/output/csv --num-trials NUMBERTRIALS --chunk-size TRIALSPERTHREAD
+credit_portfolio_model --input /path/to/read/input/csv/files/from --output /path/to/store/output/csv --num-trials NUMBERTRIALS --chunk-size TRIALSPERTHREAD --seed SEED
+```
+
+`--seed` (default `0`) sets the random number generator. The same input, seed, number of trials and chunk size
+always give the same loss distribution, independent of the number of threads. Changing the chunk size changes the
+random streams and therefore the individual trials.
+
+A small synthetic portfolio (3 risk factors, 7 risk groups, 12 borrowers, 5 rating classes) is included in
+`data/sample` and can be used to try the binary:
+
+```sh
+cargo run --release -- --input data/sample --output /tmp --num-trials 20000 --chunk-size 1000 --seed 42
 ```
 
 The input consists of six files. The files are
@@ -73,9 +84,9 @@ The input consists of six files. The files are
 `transition_probabilities.csv`
 * `borrower_id` - See borrower, must match the other file
 * `rating` - Resulting rating class
-* `probabiliy` - Probability to migrate into this class, must sum to 100%.
+* `probability` - Probability to migrate into this class, must sum to 100%.
 
-`exposure.csv`
+`exposures.csv`
 * `exposure_id` - Unique identifier of Exposure (string-like) that is used to map with other files
 * `borrower_id` - See borrower, must match the other file
 * `outstanding` - Current outstanding, not used at the moment
@@ -94,6 +105,13 @@ a straightforward borrower-by-borrower implementation of the factor model bit fo
 cargo test --release
 cargo bench --bench simulate_benchmark
 ```
+
+## Tests
+
+`cargo test --release` runs, among others, regression tests on `data/sample` (`tests/sample_data.rs`) that pin the
+mean, standard deviation and quantiles of the loss distribution for a fixed seed. If a change of the results is
+intended, print the new values with `PRINT_GOLDEN=1 cargo test --release --test sample_data -- --nocapture` and update
+the constants in the test.
 
 ## Documentation
 
