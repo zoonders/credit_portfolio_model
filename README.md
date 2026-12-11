@@ -55,6 +55,9 @@ credit_portfolio_model --input /path/to/read/input/csv/files/from --output /path
 always give the same loss distribution, independent of the number of threads. Changing the chunk size changes the
 random streams and therefore the individual trials.
 
+Random numbers come from xoshiro256++ with two non-overlapping streams per chunk (one for the systematic risk
+factors, one for the risk group and borrower variables) and the ziggurat normal sampler of `rand_distr`.
+
 A small synthetic portfolio (3 risk factors, 7 risk groups, 12 borrowers, 5 rating classes) is included in
 `data/sample` and can be used to try the binary:
 
@@ -96,14 +99,25 @@ The input consists of six files. The files are
 * `rating` - Resulting rating class
 * `valuation` - Valuation of the exposure given the rating class.
 
+## Performance
+The simulation processes trials in batches. Per batch, the systematic factors of all trials are computed first, then
+each borrower is loaded once and its migrations are evaluated for all trials of the batch, which keeps the per-borrower
+data in the cache. Borrowers with identical (normalised) risk factor weights share one systematic factor, and
+borrowers with identical migration probabilities share one set of thresholds. Sparse factor weights (a few factors
+per borrower, as given in `risk_factors.csv`) are evaluated as sparse dot products; dense weights use a matrix
+product.
+
 ## Benchmarks and tests
 `benches/simulate_benchmark.rs` runs `Portfolio::simulate` end to end on deterministic synthetic portfolios
-(see `credit_portfolio_model::synthetic`). `tests/regression.rs` checks that the optimized simulation reproduces
-a straightforward borrower-by-borrower implementation of the factor model bit for bit for a fixed seed.
+(see `credit_portfolio_model::synthetic`), `examples/timing.rs` gives a quick wall-clock time. `tests/regression.rs`
+checks the optimized simulation against a straightforward borrower-by-borrower implementation of the factor model:
+identical losses for the same random numbers, and statistically equivalent loss distributions (Kolmogorov-Smirnov
+test, expected loss per borrower against the analytical value) for independent random numbers.
 
 ```sh
 cargo test --release
 cargo bench --bench simulate_benchmark
+cargo run --release --example timing -- 20000 100 5000 10000
 ```
 
 ## Tests

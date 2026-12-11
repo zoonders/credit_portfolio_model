@@ -18,16 +18,22 @@ const SEED: u64 = 42;
 /// Analytical expected loss of the sample portfolio
 const EXPECTED_LOSS: f64 = 221_430.0;
 
-/// Pinned statistics of the loss distribution for `SEED`, `NUM_TRIALS` and `CHUNK_SIZE`
+/// Pinned statistics of the loss distribution for `SEED`, `NUM_TRIALS` and `CHUNK_SIZE`.
+///
+/// Updated when the random number generation changed (xoshiro256++ streams per chunk, one for
+/// the systematic and one for the idiosyncratic variables, drawn borrower by borrower within a
+/// batch of trials). The model is unchanged: the previous values (mean 219,472, q99 1,652,000,
+/// q99.9 2,275,666) and these agree within Monte Carlo error. With 8 million trials of both
+/// versions the tail probabilities around q99 and q99.9 agree within one standard error.
 const GOLDEN: Stats = Stats {
-    mean: 219_472.15,
-    std_dev: 411_841.757_117_975_6,
-    min: -303_000.0,
+    mean: 222_301.1,
+    std_dev: 415_519.981_206_113_24,
+    min: -250_000.0,
     median: 4_000.0,
-    q90: 810_000.0,
-    q99: 1_652_000.0,
-    q999: 2_275_666.333_333_33,
-    max: 3_045_000.0,
+    q90: 809_000.0,
+    q99: 1_679_663.333_333_33,
+    q999: 2_283_000.0,
+    max: 2_856_000.0,
 };
 
 #[derive(Debug, Clone, Copy)]
