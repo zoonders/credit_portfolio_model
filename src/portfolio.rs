@@ -1,5 +1,5 @@
 use ndarray::{Array1, Array2};
-use ndarray_linalg::{Cholesky, UPLO};
+use crate::linalg::{Cholesky, UPLO};
 use rayon::prelude::*;
 use rand::Rng;
 use rand::SeedableRng;
