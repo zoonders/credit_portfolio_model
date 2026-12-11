@@ -1,7 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
 use ndarray::{Array1};
-use ndarray_linalg::{Cholesky, UPLO};
+use credit_portfolio_model::linalg::{Cholesky, UPLO};
 use rand::SeedableRng;
 use rand_pcg::Pcg64;
 use rand_distr::{Distribution, StandardNormal};
