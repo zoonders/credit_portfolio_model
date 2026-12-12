@@ -101,6 +101,12 @@ pub fn read_correlation_matrix(path: &Path) -> Result<Array2<f64>> {
 
 /// Read all input files from directory `path` and build the portfolio
 pub fn read_portfolio(path: &Path) -> Result<Portfolio> {
+    read_portfolio_with_ids(path).map(|(pf, _)| pf)
+}
+
+/// [`read_portfolio`] that also returns the borrower ids in portfolio order, i.e. in the order
+/// of the per-borrower results of the simulation
+pub fn read_portfolio_with_ids(path: &Path) -> Result<(Portfolio, Vec<String>)> {
     let cov = read_correlation_matrix(path)?;
     let num_risk_factors = cov.ncols();
 
@@ -135,6 +141,7 @@ pub fn read_portfolio(path: &Path) -> Result<Portfolio> {
     }
 
     let mut pf = Portfolio::new(cov);
+    let mut ids = Vec::new();
     for borr_list in risk_groups.into_values() {
         let mut rg = risk_group::RiskGroup::new();
 
@@ -150,8 +157,9 @@ pub fn read_portfolio(path: &Path) -> Result<Portfolio> {
                 b.add_exposure(exposure::Exposure::new(val));
             }
             rg.add_borrower(b);
+            ids.push(borr.borrower_id);
         }
         pf.add_risk_group(rg);
     }
-    Ok(pf)
+    Ok((pf, ids))
 }

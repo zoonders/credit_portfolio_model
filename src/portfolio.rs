@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::risk_group;
+use crate::risk_measures::{LossDistribution, TailSplit};
 
 /// Target size (in bytes) of the per-thread systematic factors of a batch of trials
 const BATCH_BYTES: usize = 2 << 20;
@@ -207,6 +208,164 @@ struct Scratch {
     e2: Vec<f64>,
     /// `T` idiosyncratic variables of the current borrower
     e1: Vec<f64>,
+    /// `T` weights of the trials in the per-borrower sums (likelihood ratio times tail indicator)
+    acc: Vec<f64>,
+}
+
+/// Importance sampling by a mean shift `\mu` of the iid standard normals `N` behind the
+/// systematic factors (`x = L N`). Idiosyncratic and risk group variables are not shifted, so
+/// the model itself is unchanged.
+///
+/// The sampling density is the defensive mixture `g = \lambda \varphi(N) + (1-\lambda)
+/// \varphi(N - \mu)`: a share `\lambda` of the trials of every chunk (spread evenly, chosen by
+/// their position, so no extra random numbers are needed) is drawn without shift, the others
+/// with shift. Every trial gets the likelihood ratio of the mixture
+/// `w = 1 / (\lambda + (1-\lambda) \exp(\mu^T N - \mu^T\mu / 2))`, which is unbiased for a
+/// deterministic mixture (balance heuristic) and bounded by `1 / \lambda`. Without the
+/// defensive share a shift tuned to the far tail makes the weights in the body of the
+/// distribution very volatile, so the mean and the expected loss per borrower get noisy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeanShift {
+    mu: Vec<f64>,
+    half_norm2: f64,
+    defensive: f64,
+}
+
+impl MeanShift {
+    /// Default share of unshifted trials
+    pub const DEFAULT_DEFENSIVE: f64 = 0.1;
+
+    /// Shift of the iid systematic normals, one value per risk factor, with the default share
+    /// [`MeanShift::DEFAULT_DEFENSIVE`] of unshifted trials
+    pub fn new(mu: Vec<f64>) -> Self {
+        Self::with_defensive(mu, Self::DEFAULT_DEFENSIVE)
+    }
+
+    /// Shift with share `defensive` in `[0, 1)` of unshifted trials (`0` is a pure mean shift
+    /// with likelihood ratio `\exp(-\mu^T N + \mu^T\mu / 2)`)
+    pub fn with_defensive(mu: Vec<f64>, defensive: f64) -> Self {
+        assert!(mu.iter().all(|x| x.is_finite()), "Shift must be finite");
+        assert!((0.0..1.0).contains(&defensive), "Defensive share {defensive} must be in [0, 1)");
+        let half_norm2 = 0.5 * mu.iter().map(|x| x * x).sum::<f64>();
+        Self { mu, half_norm2, defensive }
+    }
+
+    /// Shift per risk factor
+    pub fn mu(&self) -> &[f64] {
+        &self.mu
+    }
+
+    /// Share of unshifted trials
+    pub fn defensive(&self) -> f64 {
+        self.defensive
+    }
+
+    /// Whether the trial at position `i` of its chunk is drawn without shift
+    #[inline]
+    fn unshifted(&self, i: usize) -> bool {
+        ((i + 1) as f64 * self.defensive).floor() > (i as f64 * self.defensive).floor()
+    }
+
+    /// Shift the normals `n` of the trial at position `i` of its chunk (unless it is a defensive
+    /// trial) and return its likelihood ratio
+    #[inline]
+    fn apply(&self, i: usize, n: &mut [f64]) -> f64 {
+        if !self.unshifted(i) {
+            n.iter_mut().zip(&self.mu).for_each(|(x, m)| *x += m);
+        }
+        let dot: f64 = n.iter().zip(&self.mu).map(|(x, m)| x * m).sum();
+        let lr = (dot - self.half_norm2).exp();
+        if self.defensive == 0.0 { 1.0 / lr } else { 1.0 / (self.defensive + (1.0 - self.defensive) * lr) }
+    }
+}
+
+/// Everything that determines the random numbers of a simulation. Running the same
+/// configuration twice gives the same trials, which the risk contributions rely on.
+#[derive(Clone, Debug)]
+pub struct SimulationConfig {
+    /// Number of trials
+    pub num_trials: usize,
+    /// Trials per chunk (each chunk has its own random number streams)
+    pub chunk_size: usize,
+    /// Seed of the random number generator
+    pub seed: u64,
+    /// Optional importance sampling shift of the systematic normals
+    pub shift: Option<MeanShift>,
+    /// Force the dense (`Some(true)`) or sparse (`Some(false)`) systematic factors, for tests
+    pub force_dense: Option<bool>,
+}
+
+impl SimulationConfig {
+    /// Plain Monte Carlo with `num_trials` trials in chunks of `chunk_size`
+    pub fn new(num_trials: usize, chunk_size: usize, seed: u64) -> Self {
+        Self { num_trials, chunk_size, seed, shift: None, force_dense: None }
+    }
+
+    /// Same configuration with an importance sampling shift
+    pub fn with_shift(mut self, shift: MeanShift) -> Self {
+        self.shift = Some(shift);
+        self
+    }
+}
+
+/// Result of [`Portfolio::run`]
+pub struct Simulation {
+    /// Portfolio loss of every trial, in trial order
+    pub losses: Vec<f64>,
+    /// Likelihood ratio of every trial (only with importance sampling)
+    pub weights: Option<Vec<f64>>,
+    /// Simulated expected loss of every borrower, `1/N \sum_t w_t L_{b,t}`, in portfolio order
+    pub expected_loss: Array1<f64>,
+}
+
+impl Simulation {
+    /// Weighted loss distribution for VaR, expected shortfall and the like
+    pub fn distribution(&self) -> LossDistribution {
+        LossDistribution::new(&self.losses, self.weights.as_deref())
+    }
+}
+
+/// Expected shortfall contributions of the borrowers at one confidence level
+pub struct Contributions {
+    /// Confidence level, value at risk and share of its atom in the tail
+    pub tail: TailSplit,
+    /// Expected shortfall of the portfolio
+    pub expected_shortfall: f64,
+    /// `ES_b = E[L_b | tail]` per borrower in portfolio order, they add up to `expected_shortfall`
+    pub borrower: Array1<f64>,
+}
+
+/// Settings of the cross-entropy calibration of the importance sampling shift
+#[derive(Clone, Debug)]
+pub struct CalibrationConfig {
+    /// Trials of each pilot run
+    pub pilot_trials: usize,
+    /// Confidence level the shift is tuned for (e.g. `0.999`)
+    pub level: f64,
+    /// Maximum number of pilot runs
+    pub iterations: usize,
+    /// Share of the pilot trials used as tail while the target level is not yet reached (the
+    /// `\rho` of the cross-entropy method)
+    pub rare_fraction: f64,
+    /// Seed of the pilot runs (use another seed than the main run)
+    pub seed: u64,
+    /// Share of unshifted trials of the resulting shift, see [`MeanShift`]
+    pub defensive: f64,
+}
+
+impl Default for CalibrationConfig {
+    fn default() -> Self {
+        Self { pilot_trials: 100_000, level: 0.999, iterations: 4, rare_fraction: 0.05, seed: 0x9e37_79b9_7f4a_7c15, defensive: MeanShift::DEFAULT_DEFENSIVE }
+    }
+}
+
+/// Mutable per-chunk outputs of a run, `None` if not requested
+struct ChunkOut<'a> {
+    losses: &'a mut [f64],
+    weights: Option<&'a mut [f64]>,
+    normals: Option<&'a mut [f64]>,
+    /// Losses of the same trials in an earlier run, to select the tail
+    previous: Option<&'a [f64]>,
 }
 
 /// Everything a simulation needs besides the portfolio, built once per call
@@ -305,6 +464,7 @@ impl Portfolio {
             y: vec![0.0; u * batch],
             e2: vec![0.0; batch],
             e1: vec![0.0; batch],
+            acc: vec![1.0; batch],
         }
     }
 
@@ -312,8 +472,27 @@ impl Portfolio {
     /// trial. The idiosyncratic normals are drawn from `rng_idio` borrower by borrower: per risk
     /// group first the group variable of all trials of the batch, then for each of its borrowers
     /// the borrower variable of all trials. The loss of each trial is written to `out` and the
-    /// loss of every borrower summed over the trials is added to `el`.
-    fn simulate_batch(&self, plan: &Plan, rng_sys: &mut SimRng, rng_idio: &mut SimRng, s: &mut Scratch, out: &mut [f64], el: &mut [f64]) {
+    /// loss of every borrower, weighted per trial, summed over the trials is added to `el`.
+    ///
+    /// The trial weight is the likelihood ratio of the importance sampling `shift` (`1` without),
+    /// written to `weights` if given. With `tail`, the weight is multiplied by the tail indicator
+    /// of the trial's loss in an earlier run of the same trials, so `el` sums the borrower losses
+    /// in the tail only. `normals` receives the (shifted) iid systematic normals, trial-major.
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_batch(
+        &self,
+        plan: &Plan,
+        shift: Option<&MeanShift>,
+        rng_sys: &mut SimRng,
+        rng_idio: &mut SimRng,
+        s: &mut Scratch,
+        out: &mut [f64],
+        el: &mut [f64],
+        weights: Option<&mut [f64]>,
+        normals: Option<&mut [f64]>,
+        tail: Option<(&[f64], &TailSplit)>,
+        offset: usize,
+    ) {
         let fl = &self.flat;
         let (k, u, t_len) = (self.risk_factors, fl.num_combos(), out.len());
 
@@ -324,6 +503,26 @@ impl Portfolio {
             *x = normal(&mut rng);
         }
         *rng_sys = rng;
+        let acc = &mut s.acc[..t_len];
+        match shift {
+            Some(sh) => {
+                for (t, a) in acc.iter_mut().enumerate() {
+                    *a = sh.apply(offset + t, &mut s.n[t * k..(t + 1) * k]);
+                }
+            }
+            None => acc.fill(1.0),
+        }
+        if let Some(w) = weights {
+            w.copy_from_slice(acc);
+        }
+        if let Some(n) = normals {
+            n.copy_from_slice(&s.n[..t_len * k]);
+        }
+        if let Some((previous, split)) = tail {
+            for (a, &l) in acc.iter_mut().zip(previous) {
+                *a *= split.indicator(l);
+            }
+        }
         match &plan.sys {
             Systematic::Dense(a) => unsafe {
                 // Y (U x T) = A (U x K) . N^T (K x T)
@@ -364,6 +563,7 @@ impl Portfolio {
         let w = pad.w;
         let e2 = &mut s.e2[..t_len];
         let e1 = &mut s.e1[..t_len];
+        let acc = &s.acc[..t_len];
         // Local copy, so that the generator state stays in registers
         let mut rng = rng_idio.clone();
         out.fill(0.0);
@@ -387,12 +587,15 @@ impl Portfolio {
                     let rating: usize = c.chunks_exact(4).map(|a| a.iter().map(|&a| (a < z) as usize).sum::<usize>()).sum();
                     let loss = losses[rating];
                     out[t] += loss;
-                    el_b += loss;
+                    el_b += loss * acc[t];
                 }
                 el[b] += el_b;
             }
         }
         *rng_idio = rng;
+        if let Some((previous, _)) = tail {
+            debug_assert!(out.iter().zip(previous).all(|(a, b)| a.to_bits() == b.to_bits()), "Repeated run must reproduce the trials");
+        }
     }
 
     /// Streams of every chunk: one for the systematic, one for the idiosyncratic random numbers.
@@ -415,7 +618,7 @@ impl Portfolio {
     pub fn trial(&self, rng_sys: &mut SimRng, rng_idio: &mut SimRng) -> Array1<f64> {
         let mut s = self.scratch(1);
         let mut out = Array1::zeros(self.num_borrower);
-        self.simulate_batch(&self.plan(None), rng_sys, rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap());
+        self.simulate_batch(&self.plan(None), None, rng_sys, rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, None, 0);
         out
     }
 
@@ -429,25 +632,147 @@ impl Portfolio {
     /// [`Portfolio::simulate`] with a forced way to compute the systematic factors (`Some(true)`
     /// dense, `Some(false)` sparse, `None` automatic). Both give the same result up to rounding.
     pub fn simulate_with(&self, num_trials: usize, chunk_size: usize, seed: u64, force_dense: Option<bool>) -> (Vec<f64>, Array1<f64>) {
-        let chunk_size = chunk_size.max(1);
+        let cfg = SimulationConfig { force_dense, ..SimulationConfig::new(num_trials, chunk_size, seed) };
+        let sim = self.run(&cfg);
+        (sim.losses, sim.expected_loss)
+    }
+
+    /// Simulate the trials of `cfg`, with importance sampling if `cfg.shift` is set
+    pub fn run(&self, cfg: &SimulationConfig) -> Simulation {
+        let (losses, weights, el, _) = self.run_inner(cfg, None, false);
+        let mut expected_loss = Array1::from(el);
+        expected_loss /= cfg.num_trials.max(1) as f64;
+        Simulation { losses, weights, expected_loss }
+    }
+
+    /// Expected shortfall contributions at `level` of the trials of `sim`, which must be the
+    /// result of [`Portfolio::run`] with the same `cfg`.
+    ///
+    /// The trials are simulated a second time with the same random numbers (so this costs about
+    /// one more run), now summing per borrower `w_t c_t L_{b,t}` with the tail indicator `c_t`
+    /// of [`TailSplit`]. The contributions `ES_b = 1/(N (1-q)) \sum_t w_t c_t L_{b,t}` add up to
+    /// the expected shortfall of the portfolio (Euler allocation).
+    pub fn es_contributions(&self, cfg: &SimulationConfig, sim: &Simulation, level: f64) -> Contributions {
+        assert_eq!(sim.losses.len(), cfg.num_trials, "Simulation does not match the configuration");
+        let dist = sim.distribution();
+        let tail = dist.tail_split(level);
+        let expected_shortfall = dist.expected_shortfall(level);
+        drop(dist);
+        let (_, _, el, _) = self.run_inner(cfg, Some((&sim.losses, &tail)), false);
+        let mut borrower = Array1::from(el);
+        borrower /= cfg.num_trials as f64 * (1.0 - level);
+        Contributions { tail, expected_shortfall, borrower }
+    }
+
+    /// Cross-entropy calibration of the importance sampling shift for the tail at `cal.level`.
+    ///
+    /// Each pilot run (with the shift found so far) sets the threshold `\gamma` to the smaller of
+    /// the estimated `VaR` at `cal.level` and the loss exceeded by `cal.rare_fraction` of the
+    /// pilot trials. The new shift is the likelihood-ratio weighted mean of the iid systematic
+    /// normals of the trials with a loss of at least `\gamma`, which is the member of the family
+    /// `N(\mu, I)` closest (in Kullback-Leibler divergence) to the distribution of the normals
+    /// conditional on `L >= \gamma`. It stops after the run in which `\gamma` reached the target.
+    pub fn calibrate_shift(&self, cal: &CalibrationConfig, chunk_size: usize) -> MeanShift {
+        assert!(cal.pilot_trials > 0 && cal.rare_fraction > 0.0 && cal.rare_fraction < 1.0);
+        let k = self.risk_factors;
+        let mut shift = MeanShift::with_defensive(vec![0.0; k], cal.defensive);
+        for it in 0..cal.iterations {
+            let seed = cal.seed.wrapping_add((it as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
+            let cfg = SimulationConfig::new(cal.pilot_trials, chunk_size, seed).with_shift(shift.clone());
+            let (losses, weights, _, normals) = self.run_inner(&cfg, None, true);
+            let (weights, normals) = (weights.unwrap(), normals.unwrap());
+            let target = LossDistribution::new(&losses, Some(&weights)).value_at_risk(cal.level);
+            let raw = LossDistribution::new(&losses, None).value_at_risk(1.0 - cal.rare_fraction);
+            let gamma = target.min(raw);
+
+            let mut mu = vec![0.0; k];
+            let mut total = 0.0;
+            for (t, (&l, &w)) in losses.iter().zip(&weights).enumerate() {
+                if l >= gamma {
+                    total += w;
+                    mu.iter_mut().zip(&normals[t * k..(t + 1) * k]).for_each(|(m, x)| *m += w * x);
+                }
+            }
+            if total.is_nan() || total <= 0.0 {
+                break;
+            }
+            mu.iter_mut().for_each(|m| *m /= total);
+            shift = MeanShift::with_defensive(mu, cal.defensive);
+            if gamma >= target {
+                break;
+            }
+        }
+        shift
+    }
+
+    /// Simulate all chunks of `cfg` in parallel. Returns the losses, the likelihood ratios (with
+    /// a shift), the per-borrower sums and, if `want_normals`, the iid systematic normals.
+    #[allow(clippy::type_complexity)]
+    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
+        let num_trials = cfg.num_trials;
+        let chunk_size = cfg.chunk_size.max(1);
+        let k = self.risk_factors;
+        if let Some(sh) = &cfg.shift {
+            assert_eq!(sh.mu.len(), k, "Shift needs one value per risk factor");
+        }
+        if let Some((previous, _)) = tail {
+            assert_eq!(previous.len(), num_trials);
+        }
+        let num_chunks = num_trials.div_ceil(chunk_size);
         let mut out = vec![0_f64; num_trials];
+        let mut weights = cfg.shift.as_ref().map(|_| vec![0_f64; num_trials]);
+        let mut normals = want_normals.then(|| vec![0_f64; num_trials * k]);
         let out_borr = Mutex::new(vec![0_f64; self.num_borrower]);
-        let rngs = Self::chunk_rngs(seed, num_trials.div_ceil(chunk_size));
-        let plan = self.plan(force_dense);
+        let rngs = Self::chunk_rngs(cfg.seed, num_chunks);
+        let plan = self.plan(cfg.force_dense);
         let batch = self.batch_size().min(chunk_size);
 
-        out.par_chunks_mut(chunk_size).zip(rngs.into_par_iter()).for_each(|(chunk, (mut rng_sys, mut rng_idio))| {
+        fn split(v: Option<&mut Vec<f64>>, size: usize, n: usize) -> Vec<Option<&mut [f64]>> {
+            match v {
+                Some(v) => v.chunks_mut(size.max(1)).map(Some).collect(),
+                None => (0..n).map(|_| None).collect(),
+            }
+        }
+        let jobs: Vec<ChunkOut> = out
+            .chunks_mut(chunk_size)
+            .zip(split(weights.as_mut(), chunk_size, num_chunks))
+            .zip(split(normals.as_mut(), chunk_size * k, num_chunks))
+            .enumerate()
+            .map(|(c, ((losses, weights), normals))| ChunkOut {
+                losses,
+                weights,
+                normals,
+                previous: tail.map(|(p, _)| &p[c * chunk_size..(c * chunk_size + chunk_size).min(num_trials)]),
+            })
+            .collect();
+
+        jobs.into_par_iter().zip(rngs.into_par_iter()).for_each(|(job, (mut rng_sys, mut rng_idio))| {
+            let ChunkOut { losses, mut weights, mut normals, previous } = job;
             let mut s = self.scratch(batch);
             let mut loc_borr = vec![0_f64; self.num_borrower];
-            for vals in chunk.chunks_mut(batch) {
-                self.simulate_batch(&plan, &mut rng_sys, &mut rng_idio, &mut s, vals, &mut loc_borr);
+            let len = losses.len();
+            let mut start = 0;
+            while start < len {
+                let end = (start + batch).min(len);
+                self.simulate_batch(
+                    &plan,
+                    cfg.shift.as_ref(),
+                    &mut rng_sys,
+                    &mut rng_idio,
+                    &mut s,
+                    &mut losses[start..end],
+                    &mut loc_borr,
+                    weights.as_deref_mut().map(|w| &mut w[start..end]),
+                    normals.as_deref_mut().map(|n| &mut n[start * k..end * k]),
+                    tail.map(|(_, split)| (&previous.unwrap()[start..end], split)),
+                    start,
+                );
+                start = end;
             }
             let mut share = out_borr.lock().unwrap();
             share.iter_mut().zip(&loc_borr).for_each(|(a, b)| *a += b);
         });
 
-        let mut el = Array1::from(out_borr.into_inner().unwrap());
-        el /= num_trials as f64;
-        (out, el)
+        (out, weights, out_borr.into_inner().unwrap(), normals)
     }
 }
