@@ -154,6 +154,11 @@ impl Borrower {
         &self.p_mig
     }
 
+    /// Exposures of the borrower in the order they were added
+    pub fn exposures(&self) -> &[exposure::Exposure] {
+        &self.exposures
+    }
+
     /// Losses for all rating classes
     pub fn losses(&self) -> &Array1<f64> {
         &self.losses

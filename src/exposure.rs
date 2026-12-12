@@ -18,6 +18,11 @@ impl Exposure {
         self.valuation.get(*index).expect("Index out of range")
     }
 
+    /// Valuations for all rating classes
+    pub fn valuations(&self) -> &[f64] {
+        &self.valuation
+    }
+
     /// Number of valuations, should be equal to number of rating classes
     pub fn num_values(&self) -> usize {
         self.valuation.len()

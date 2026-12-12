@@ -1,12 +1,12 @@
-//! Reading a portfolio from the six input csv files.
+//! Reading a portfolio from the six input csv files, and writing one to them.
 //!
 //! The expected files and columns are described in the README. Risk groups are added to the
 //! portfolio sorted by their identifier and borrowers keep the order of `borrower.csv`, so the
 //! same input and seed always give the same simulation result.
 
-use csv::Reader;
+use csv::{Reader, Writer};
 use ndarray::Array2;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -25,14 +25,14 @@ pub const TRANSITION_FILE: &str = "transition_probabilities.csv";
 pub const EXPOSURE_FILE: &str = "exposures.csv";
 pub const VALUATION_FILE: &str = "valuations.csv";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct CovarianceCell {
     risk_factor_1: usize,
     risk_factor_2: usize,
     correlation: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct BorrowerRow {
     borrower_id: String,
     risk_group: String,
@@ -41,21 +41,21 @@ struct BorrowerRow {
     eps: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct MigrationProb {
     borrower_id: String,
     rating: usize,
     probability: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct RiskFactor {
     borrower_id: String,
     risk_factor: usize,
     weight: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct ExposureRow {
     exposure_id: String,
     borrower_id: String,
@@ -63,7 +63,7 @@ struct ExposureRow {
     outstanding: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Valuation {
     exposure_id: String,
     rating: usize,
@@ -162,4 +162,81 @@ pub fn read_portfolio_with_ids(path: &Path) -> Result<(Portfolio, Vec<String>)> 
         pf.add_risk_group(rg);
     }
     Ok((pf, ids))
+}
+
+fn write_rows<T: Serialize>(path: &Path, file: &str, rows: impl IntoIterator<Item = T>) -> Result<()> {
+    let file_path = path.join(file);
+    let err = |e: csv::Error| format!("{}: {e}", file_path.display());
+    let mut wtr = Writer::from_path(&file_path).map_err(err)?;
+    for row in rows {
+        wtr.serialize(row).map_err(err)?;
+    }
+    wtr.flush().map_err(|e| format!("{}: {e}", file_path.display()))?;
+    Ok(())
+}
+
+/// Write a portfolio to the six input csv files in directory `path` (created if needed), so that
+/// the binary can run on it. [`read_portfolio`] of the written files gives the same portfolio
+/// (values are written with full precision) in the same order, so the simulation results are
+/// identical.
+///
+/// Borrowers, risk groups and exposures are numbered in portfolio order with zero-padded ids
+/// (`B0000001`, `RG000001`, `E00000001`). Only non-zero risk factor weights are written. The
+/// column `outstanding` of `exposures.csv` is not used by the model and set to the valuation in
+/// the current rating. Returns the borrower ids in portfolio order.
+pub fn write_portfolio(pf: &Portfolio, path: &Path) -> Result<Vec<String>> {
+    std::fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    let cov = pf.cov();
+    write_rows(path, CORRELATION_FILE, cov.indexed_iter().map(|((i, j), &c)| CovarianceCell {
+        risk_factor_1: i,
+        risk_factor_2: j,
+        correlation: c,
+    }))?;
+
+    let (mut borrowers, mut factors, mut transitions, mut exposures, mut valuations) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut ids = Vec::new();
+    let mut num_exposures = 0;
+    for (g, rg) in pf.iter_risk_group().enumerate() {
+        let risk_group = format!("RG{:06}", g + 1);
+        for borr in rg.iter_borrower() {
+            let borrower_id = format!("B{:07}", ids.len() + 1);
+            borrowers.push(BorrowerRow {
+                borrower_id: borrower_id.clone(),
+                risk_group: risk_group.clone(),
+                rating: borr.rating(),
+                r2: borr.rho(),
+                eps: borr.eps(),
+            });
+            for (risk_factor, &weight) in borr.risk_factor_weights().iter().enumerate() {
+                if weight != 0.0 {
+                    factors.push(RiskFactor { borrower_id: borrower_id.clone(), risk_factor, weight });
+                }
+            }
+            for (rating, &probability) in borr.migration_probabilities().iter().enumerate() {
+                transitions.push(MigrationProb { borrower_id: borrower_id.clone(), rating, probability });
+            }
+            for exp in borr.exposures() {
+                num_exposures += 1;
+                let exposure_id = format!("E{num_exposures:08}");
+                let val = exp.valuations();
+                exposures.push(ExposureRow {
+                    exposure_id: exposure_id.clone(),
+                    borrower_id: borrower_id.clone(),
+                    outstanding: val.get(borr.rating()).copied().unwrap_or(0.0),
+                });
+                for (rating, &valuation) in val.iter().enumerate() {
+                    valuations.push(Valuation { exposure_id: exposure_id.clone(), rating, valuation });
+                }
+            }
+            ids.push(borrower_id);
+        }
+    }
+    write_rows(path, BORROWER_FILE, borrowers)?;
+    write_rows(path, RISK_FACTOR_FILE, factors)?;
+    write_rows(path, TRANSITION_FILE, transitions)?;
+    write_rows(path, EXPOSURE_FILE, exposures)?;
+    write_rows(path, VALUATION_FILE, valuations)?;
+    Ok(ids)
 }
