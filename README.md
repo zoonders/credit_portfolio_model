@@ -46,7 +46,7 @@ cargo install credit_portfolio_model
 
 ## Usage
 The crate comes with a binary that reads csv-data with the portfolio information and outputs the loss-distribution
-and its risk measures. They are also printed on stdout.
+and its risk measures.
 
 ```sh
 credit_portfolio_model --input /path/to/read/input/csv/files/from --output /path/to/store/output/csv --num-trials NUMBERTRIALS --chunk-size TRIALSPERTHREAD --seed SEED
@@ -61,6 +61,17 @@ Options for the tail of the loss distribution:
 * `--importance-sampling` - shift the systematic factors towards the tail, see below. `--is-level` (default: the
   contribution level or the highest of `--levels`), `--is-pilot-trials` (default 100,000), `--is-iterations`
   (default 4) and `--is-defensive` (default 0.1) control the calibration
+
+Terminal output:
+
+* While running, progress bars on stderr show the trials done, throughput, elapsed time and ETA of every phase
+  (importance sampling calibration, simulation, contributions). They are drawn only if stderr is a terminal; `-q` /
+  `--quiet` turns them and the status messages off. The counter is updated once per batch of trials, so it does not
+  slow down the simulation measurably.
+* At the end a result overview is printed on stdout: run statistics (trials/s, times, effective sample size with
+  importance sampling), analytical and simulated expected loss with its standard error, standard deviation (unexpected
+  loss), median, minimum and maximum, VaR, ES and VaR - EL per level, a histogram of the loss distribution with the
+  VaR levels marked and, with `--contribution-level`, the `--top N` (default 10) borrowers by ES contribution.
 
 Output files:
 

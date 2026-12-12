@@ -7,3 +7,5 @@ pub mod portfolio;
 pub mod input;
 pub mod synthetic;
 pub mod risk_measures;
+pub mod progress;
+pub mod report;

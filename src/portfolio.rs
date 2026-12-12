@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::progress::Progress;
 use crate::risk_group;
 use crate::risk_measures::{LossDistribution, TailSplit};
 
@@ -293,17 +294,25 @@ pub struct SimulationConfig {
     pub shift: Option<MeanShift>,
     /// Force the dense (`Some(true)`) or sparse (`Some(false)`) systematic factors, for tests
     pub force_dense: Option<bool>,
+    /// Counter of finished trials for a progress display (does not change the result)
+    pub progress: Option<Progress>,
 }
 
 impl SimulationConfig {
     /// Plain Monte Carlo with `num_trials` trials in chunks of `chunk_size`
     pub fn new(num_trials: usize, chunk_size: usize, seed: u64) -> Self {
-        Self { num_trials, chunk_size, seed, shift: None, force_dense: None }
+        Self { num_trials, chunk_size, seed, shift: None, force_dense: None, progress: None }
     }
 
     /// Same configuration with an importance sampling shift
     pub fn with_shift(mut self, shift: MeanShift) -> Self {
         self.shift = Some(shift);
+        self
+    }
+
+    /// Same configuration, counting finished trials in `progress`
+    pub fn with_progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
         self
     }
 }
@@ -351,11 +360,13 @@ pub struct CalibrationConfig {
     pub seed: u64,
     /// Share of unshifted trials of the resulting shift, see [`MeanShift`]
     pub defensive: f64,
+    /// Counter of finished pilot trials (over all pilot runs) for a progress display
+    pub progress: Option<Progress>,
 }
 
 impl Default for CalibrationConfig {
     fn default() -> Self {
-        Self { pilot_trials: 100_000, level: 0.999, iterations: 4, rare_fraction: 0.05, seed: 0x9e37_79b9_7f4a_7c15, defensive: MeanShift::DEFAULT_DEFENSIVE }
+        Self { pilot_trials: 100_000, level: 0.999, iterations: 4, rare_fraction: 0.05, seed: 0x9e37_79b9_7f4a_7c15, defensive: MeanShift::DEFAULT_DEFENSIVE, progress: None }
     }
 }
 
@@ -678,7 +689,8 @@ impl Portfolio {
         let mut shift = MeanShift::with_defensive(vec![0.0; k], cal.defensive);
         for it in 0..cal.iterations {
             let seed = cal.seed.wrapping_add((it as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
-            let cfg = SimulationConfig::new(cal.pilot_trials, chunk_size, seed).with_shift(shift.clone());
+            let mut cfg = SimulationConfig::new(cal.pilot_trials, chunk_size, seed).with_shift(shift.clone());
+            cfg.progress = cal.progress.clone();
             let (losses, weights, _, normals) = self.run_inner(&cfg, None, true);
             let (weights, normals) = (weights.unwrap(), normals.unwrap());
             let target = LossDistribution::new(&losses, Some(&weights)).value_at_risk(cal.level);
@@ -767,6 +779,9 @@ impl Portfolio {
                     tail.map(|(_, split)| (&previous.unwrap()[start..end], split)),
                     start,
                 );
+                if let Some(p) = &cfg.progress {
+                    p.add(end - start);
+                }
                 start = end;
             }
             let mut share = out_borr.lock().unwrap();

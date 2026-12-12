@@ -97,6 +97,31 @@ impl LossDistribution {
         (self.sorted.first().map_or(f64::NAN, |x| x.0), self.sorted.last().map_or(f64::NAN, |x| x.0))
     }
 
+    /// Number of trials (not weighted) with a loss above `x`
+    pub fn count_above(&self, x: f64) -> usize {
+        self.sorted.len() - self.sorted.partition_point(|(l, _)| *l <= x)
+    }
+
+    /// Probability mass of `bins` equally wide bins on `[lo, hi)`, plus the mass below `lo` and
+    /// at or above `hi`: `(bins, below, above)`. All masses are `1/N \sum w_i` over the trials
+    /// in the bin, so with importance sampling they estimate the true probabilities.
+    pub fn histogram(&self, lo: f64, hi: f64, bins: usize) -> (Vec<f64>, f64, f64) {
+        assert!(bins > 0 && hi > lo, "Histogram needs bins and hi > lo");
+        let width = (hi - lo) / bins as f64;
+        let (mut mass, mut below, mut above) = (vec![0.0; bins], 0.0, 0.0);
+        for &(l, w) in &self.sorted {
+            if l < lo {
+                below += w;
+            } else if l >= hi {
+                above += w;
+            } else {
+                mass[(((l - lo) / width) as usize).min(bins - 1)] += w;
+            }
+        }
+        mass.iter_mut().for_each(|m| *m /= self.n);
+        (mass, below / self.n, above / self.n)
+    }
+
     /// Value at risk and the share of its atom that belongs to the tail at level `level`
     pub fn tail_split(&self, level: f64) -> TailSplit {
         assert!(level > 0.0 && level < 1.0, "Confidence level {level} must be in (0, 1)");
@@ -193,6 +218,20 @@ mod tests {
         assert!(close(t.atom_fraction, 0.0));
         assert!(close(d.expected_shortfall(0.95), 7.0 + 0.25 * 2.0 / (5.0 * 0.05)));
         assert!(close(d.effective_sample_size(), 25.0 / (0.25 + 2.25 + 1.0 + 0.0625 + 3.0625)));
+    }
+
+    #[test]
+    fn histogram_masses() {
+        let losses: Vec<f64> = (0..100).map(f64::from).collect();
+        let d = LossDistribution::new(&losses, None);
+        let (bins, below, above) = d.histogram(10.0, 90.0, 4);
+        assert_eq!(bins.len(), 4);
+        assert!(bins.iter().all(|&m| close(m, 0.2)));
+        assert!(close(below, 0.1) && close(above, 0.1));
+        let w = vec![0.5; 100];
+        let d = LossDistribution::new(&losses, Some(&w));
+        let (bins, below, above) = d.histogram(0.0, 100.0, 2);
+        assert!(close(bins[0] + bins[1] + below + above, 0.5));
     }
 
     #[test]
