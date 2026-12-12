@@ -18,12 +18,15 @@
 use clap::Parser;
 use csv::Writer;
 use std::error::Error;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Instant;
 use chrono::Local;
 
 use credit_portfolio_model::input;
 use credit_portfolio_model::portfolio::{CalibrationConfig, MeanShift, SimulationConfig};
+use credit_portfolio_model::progress::ProgressBar;
+use credit_portfolio_model::report::{ContributionSummary, Contributor, Report, RunInfo};
 
 // Arguments
 #[derive(Parser, Debug)]
@@ -80,6 +83,15 @@ struct Args {
     /// Share of unshifted trials of the importance sampling (defensive mixture)
     #[arg(long, default_value_t = MeanShift::DEFAULT_DEFENSIVE)]
     is_defensive: f64,
+
+    /// Number of borrowers listed in the top risk contributors of the result overview
+    #[arg(long, default_value_t = 10)]
+    top: usize,
+
+    /// No progress bars and status messages on stderr (the result overview is still printed).
+    /// Progress bars are also left out if stderr is not a terminal
+    #[arg(short, long)]
+    quiet: bool,
 }
 
 fn check_level(name: &str, q: f64) -> Result<(), Box<dyn Error>> {
@@ -104,11 +116,25 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         return Err("Number of trials must be positive".into());
     }
 
+    let show_bars = !args.quiet && std::io::stderr().is_terminal();
+    let status = |msg: String| {
+        if !args.quiet {
+            eprintln!("{msg}");
+        }
+    };
+
     let (pf, ids) = input::read_portfolio_with_ids(Path::new(&args.input)).map_err(|e| format!("reading input: {e}"))?;
-    println!("Finished initialization {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    status(format!(
+        "Finished initialization {}: {} borrowers, {} trials on {} threads",
+        Local::now().format("%Y-%m-%d %H:%M:%S"),
+        pf.num_borrower(),
+        args.num_trials,
+        rayon::current_num_threads()
+    ));
     let start = Instant::now();
 
     let mut cfg = SimulationConfig::new(args.num_trials, args.chunk_size, args.seed);
+    let mut is_info = None;
     if args.importance_sampling {
         let level = args
             .is_level
@@ -118,22 +144,41 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 if highest.is_nan() { 0.999 } else { highest }
             });
         check_level("Importance sampling level", level)?;
+        let bar = ProgressBar::start("IS calibration", (args.is_pilot_trials * args.is_iterations) as u64, show_bars);
         let cal = CalibrationConfig {
             pilot_trials: args.is_pilot_trials,
             level,
             iterations: args.is_iterations,
             defensive: args.is_defensive,
             seed: args.seed ^ CalibrationConfig::default().seed,
+            progress: Some(bar.progress()),
             ..Default::default()
         };
         let shift = pf.calibrate_shift(&cal, args.chunk_size);
+        bar.finish();
         let norm = shift.mu().iter().map(|x| x * x).sum::<f64>().sqrt();
-        println!("Importance sampling shift for level {level}: |mu| = {norm:.3} ({:.3} s)", start.elapsed().as_secs_f64());
+        status(format!("Importance sampling shift for level {level}: |mu| = {norm:.3} ({:.3} s)", start.elapsed().as_secs_f64()));
+        is_info = Some((level, norm));
         cfg = cfg.with_shift(shift);
     }
 
-    let sim = pf.run(&cfg);
-    println!("Done after {:.3} s", start.elapsed().as_secs_f64());
+    let sim_start = Instant::now();
+    let bar = ProgressBar::start("Simulation", args.num_trials as u64, show_bars);
+    let sim = pf.run(&cfg.clone().with_progress(bar.progress()));
+    bar.finish();
+    let simulation_secs = sim_start.elapsed().as_secs_f64();
+    status(format!("Simulation done after {:.3} s", start.elapsed().as_secs_f64()));
+
+    let contributions = match args.contribution_level {
+        Some(q) => {
+            let bar = ProgressBar::start("Contributions", args.num_trials as u64, show_bars);
+            let c = pf.es_contributions(&cfg.clone().with_progress(bar.progress()), &sim, q);
+            bar.finish();
+            status(format!("ES contributions ({:.1}%) done after {:.3} s", 100.0 * q, start.elapsed().as_secs_f64()));
+            Some(c)
+        }
+        None => None,
+    };
 
     let dist = sim.distribution();
     let mut measures: Vec<(&str, Option<f64>, f64)> = vec![
@@ -150,16 +195,36 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         measures.push(("value_at_risk", Some(q), dist.value_at_risk(q)));
         measures.push(("expected_shortfall", Some(q), dist.expected_shortfall(q)));
     }
-    drop(dist);
 
-    println!("Exp Loss:     {:15.2}", pf.expected_loss());
-    println!("Exp Loss Sim: {:15.2}", sim.expected_loss.sum());
-    for (name, level, value) in &measures[1..] {
-        match level {
-            Some(q) => println!("{:<20} {:>7}: {value:15.2}", name, format!("({:.1}%)", 100.0 * q)),
-            None => println!("{name:<29}: {value:15.2}"),
-        }
-    }
+    let report = Report {
+        run: RunInfo {
+            num_borrowers: pf.num_borrower(),
+            num_trials: args.num_trials,
+            chunk_size: args.chunk_size,
+            seed: args.seed,
+            threads: rayon::current_num_threads(),
+            simulation_secs,
+            total_secs: start.elapsed().as_secs_f64(),
+            importance_sampling: is_info,
+        },
+        dist: &dist,
+        expected_loss: pf.expected_loss(),
+        levels: args.levels.clone(),
+        contributions: contributions.as_ref().map(|c| ContributionSummary {
+            level: c.tail.level,
+            expected_shortfall: c.expected_shortfall,
+            borrowers: ids
+                .iter()
+                .zip(sim.expected_loss.iter())
+                .zip(c.borrower.iter())
+                .map(|((id, &el), &es)| Contributor { id: id.clone(), expected_loss: el, es_contribution: es })
+                .collect(),
+            top: args.top,
+        }),
+    };
+    print!("{}", report.render());
+    drop(report);
+    drop(dist);
 
     let outpath = Path::new(&args.output);
     let mut writer = Writer::from_path(outpath.join("risk_measures.csv")).map_err(|e| format!("output: {e}"))?;
@@ -169,9 +234,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     }
     writer.flush()?;
 
-    if let Some(q) = args.contribution_level {
-        let c = pf.es_contributions(&cfg, &sim, q);
-        println!("ES contributions ({:.1}%): VaR {:.2}, ES {:.2} ({:.3} s)", 100.0 * q, c.tail.var, c.expected_shortfall, start.elapsed().as_secs_f64());
+    if let Some(c) = &contributions {
         let mut writer = Writer::from_path(outpath.join("risk_contributions.csv"))?;
         writer.write_record(["borrower_id", "expected_loss", "es_contribution", "es_share"])?;
         for ((id, el), es) in ids.iter().zip(sim.expected_loss.iter()).zip(c.borrower.iter()) {
