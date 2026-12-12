@@ -25,6 +25,8 @@ pub struct SyntheticConfig {
     pub num_borrowers: usize,
     /// Number of rating classes, the last one is default
     pub num_ratings: usize,
+    /// Number of (randomly chosen, possibly repeated) risk factors each borrower depends on
+    pub factors_per_borrower: usize,
     /// Seed used to generate the portfolio data
     pub seed: u64,
 }
@@ -36,6 +38,7 @@ impl Default for SyntheticConfig {
             num_risk_groups: 1_000,
             num_borrowers: 2_000,
             num_ratings: 8,
+            factors_per_borrower: 3,
             seed: 42,
         }
     }
@@ -89,7 +92,7 @@ pub fn portfolio(cfg: &SyntheticConfig) -> Portfolio {
         for _ in 0..size {
             // A few non-zero factor weights per borrower
             let mut w = vec![0.0; k];
-            for _ in 0..3 {
+            for _ in 0..cfg.factors_per_borrower {
                 w[rng.gen_range(0..k)] += rng.gen_range(0.1..1.0);
             }
             let rating = rng.gen_range(0..cfg.num_ratings - 1);

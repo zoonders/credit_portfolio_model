@@ -119,6 +119,11 @@ impl Borrower {
         self.losses.get(*index).expect("Value not in range")
     }
 
+    /// Current rating class (index)
+    pub fn rating(&self) -> usize {
+        self.rating
+    }
+
     /// Risk factor weights `\phi` of the borrower
     pub fn risk_factor_weights(&self) -> &Array1<f64> {
         &self.risk_factor_weights
@@ -142,6 +147,11 @@ impl Borrower {
     /// Migration thresholds (one less than the number of rating classes)
     pub fn thresholds(&self) -> &[f64] {
         &self.c_mig
+    }
+
+    /// Migration probabilities into all rating classes
+    pub fn migration_probabilities(&self) -> &Array1<f64> {
+        &self.p_mig
     }
 
     /// Losses for all rating classes
