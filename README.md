@@ -30,10 +30,11 @@ The following features are implemented:
 * Migration mode
 * Risk groups
 * Multi-threading
+* Value at risk and expected shortfall at any confidence level
+* Expected shortfall contributions per borrower (Euler allocation)
+* Importance sampling of the systematic factors for more accurate tail measures
 
 Features that could be implemented, but are not at the moment
-* Expected shortfall calculations and other risk measures
-* Alternative sampling methods for better tail measure sampling
 * Random losses based on random process in case of default
 
 ## Installation
@@ -44,12 +45,61 @@ cargo install credit_portfolio_model
 ```
 
 ## Usage
-The crate comes with a binary that reads csv-data with the portfolio information and outputs the loss-distribution.
-Besides, Mean and quantile information of the loss distribution is provided on stdout.
+The crate comes with a binary that reads csv-data with the portfolio information and outputs the loss-distribution
+and its risk measures. They are also printed on stdout.
 
 ```sh
 credit_portfolio_model --input /path/to/read/input/csv/files/from --output /path/to/store/output/csv --num-trials NUMBERTRIALS --chunk-size TRIALSPERTHREAD --seed SEED
 ```
+
+Options for the tail of the loss distribution:
+
+* `--levels 0.9,0.99,0.999` - confidence levels of value at risk and expected shortfall (default as shown)
+* `--contribution-level Q` - write the expected shortfall contributions of all borrowers at level `Q` to
+  `risk_contributions.csv`. This simulates the trials a second time with the same random numbers, so it roughly
+  doubles the run time
+* `--importance-sampling` - shift the systematic factors towards the tail, see below. `--is-level` (default: the
+  contribution level or the highest of `--levels`), `--is-pilot-trials` (default 100,000), `--is-iterations`
+  (default 4) and `--is-defensive` (default 0.1) control the calibration
+
+Output files:
+
+* `loss_distribution.csv` - portfolio loss of every trial (`Loss`), with importance sampling also its likelihood ratio
+  (`Weight`)
+* `risk_measures.csv` - `measure,level,value` rows: analytical `expected_loss`, simulated `mean` and `std_dev`,
+  `median`, `value_at_risk` and `expected_shortfall` per level; with importance sampling also `total_weight` (close to
+  1) and `effective_sample_size`
+* `risk_contributions.csv` - `borrower_id`, simulated `expected_loss`, `es_contribution` and `es_share` per borrower
+  (with `--contribution-level`)
+
+### Risk measures
+
+With `N` trials, losses `L_t` and likelihood ratios `w_t` (`1` without importance sampling), tail probabilities are
+estimated as `P(L > x) = 1/N sum_t w_t 1{L_t > x}`. Then
+
+* `VaR_q = min{x : P(L > x) <= 1 - q}`, the lower `q`-quantile. Note that it is not interpolated between trials as the
+  `statrs` quantile printed in earlier versions
+* `ES_q = VaR_q + E[(L - VaR_q)^+] / (1 - q)`, the mean of the worst `1 - q` of the distribution. Migration losses are
+  discrete, so several trials may have the loss `VaR_q`; they are included in the tail with the fraction that fills
+  it up to the probability `1 - q`
+* The contribution of borrower `b` is `ES_b = E[L_b c_t] / (1 - q)` with the tail indicator `c_t` above (1 beyond
+  `VaR_q`, the fraction at `VaR_q`). The contributions add up to `ES_q`
+
+### Importance sampling
+
+The iid normals `N` behind the systematic factors are drawn from `N(mu, I)` instead of `N(0, I)` for 90% (default) of the
+trials of every chunk (the other 10%, spread evenly, stay unshifted: a defensive mixture that bounds the likelihood
+ratios by 10 and keeps the mean and the expected loss per borrower accurate). Each trial carries the likelihood ratio
+`w = 1 / (0.1 + 0.9 exp(mu.N - |mu|^2/2))`. The idiosyncratic and risk group variables are not changed, so all
+estimators stay unbiased and the model is the same.
+
+`mu` is found by the cross-entropy method: a few pilot runs (with their own seeds), each setting `mu` to the
+weighted mean of the normals of the pilot trials with a loss beyond the current threshold, which moves from the 95%
+quantile of the pilot towards `VaR` at the target level. On synthetic portfolios with 10 to 100 factors this lowers
+the standard deviation of the 99.9% expected shortfall by a factor of 5 to 16 at the same number of trials (25 to
+250 times fewer trials for the same accuracy) with no measurable extra time per trial. The gain is smaller for
+portfolios dominated by idiosyncratic risk, such as the 12-borrower sample.
+`cargo run --release --example tail_risk` compares both on a synthetic portfolio.
 
 `--seed` (default `0`) sets the random number generator. The same input, seed, number of trials and chunk size
 always give the same loss distribution, independent of the number of threads. Changing the chunk size changes the

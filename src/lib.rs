@@ -6,3 +6,4 @@ pub mod risk_group;
 pub mod portfolio;
 pub mod input;
 pub mod synthetic;
+pub mod risk_measures;

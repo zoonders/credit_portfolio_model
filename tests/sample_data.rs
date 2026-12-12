@@ -186,3 +186,38 @@ fn binary_uses_seed_argument() {
     lib.sort_by(f64::total_cmp);
     assert_eq!(cli, lib);
 }
+
+#[test]
+fn binary_writes_risk_measures_and_contributions() {
+    let out_dir = std::env::temp_dir().join(format!("cpm_sample_tail_{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_credit_portfolio_model"))
+        .arg("--input").arg(sample_dir())
+        .arg("--output").arg(&out_dir)
+        .args(["--num-trials", "20000", "--chunk-size", "1000", "--seed", "3"])
+        .args(["--importance-sampling", "--is-pilot-trials", "20000", "--contribution-level", "0.99"])
+        .output()
+        .expect("Binary must run");
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+
+    let mut rdr = csv::Reader::from_path(out_dir.join("risk_measures.csv")).unwrap();
+    let rows: Vec<(String, String, f64)> = rdr.records().map(|r| {
+        let r = r.unwrap();
+        (r[0].to_string(), r[1].to_string(), r[2].parse().unwrap())
+    }).collect();
+    let es = rows.iter().find(|(m, l, _)| m == "expected_shortfall" && l == "0.99").unwrap().2;
+    let var = rows.iter().find(|(m, l, _)| m == "value_at_risk" && l == "0.99").unwrap().2;
+    assert!(es >= var && var > 0.0);
+
+    let mut rdr = csv::Reader::from_path(out_dir.join("risk_contributions.csv")).unwrap();
+    let ids: Vec<(String, f64)> = rdr.records().map(|r| {
+        let r = r.unwrap();
+        (r[0].to_string(), r[2].parse().unwrap())
+    }).collect();
+    assert_eq!(ids.len(), 12);
+    assert_close("sum of ES contributions", ids.iter().map(|x| x.1).sum(), es);
+
+    let mut rdr = csv::Reader::from_path(out_dir.join("loss_distribution.csv")).unwrap();
+    assert_eq!(rdr.headers().unwrap().iter().collect::<Vec<_>>(), ["Loss", "Weight"]);
+    std::fs::remove_dir_all(&out_dir).ok();
+}
