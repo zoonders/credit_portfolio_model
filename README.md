@@ -181,6 +181,43 @@ cargo bench --bench simulate_benchmark
 cargo run --release --example timing -- 20000 100 5000 10000
 ```
 
+### Benchmark data
+
+All benchmark and timing numbers come from synthetic portfolios, not from real data. They are built by
+`credit_portfolio_model::synthetic::portfolio` (`src/synthetic.rs`) from a seeded random number generator, so the same
+sizes and seed always give exactly the same portfolio on every machine:
+
+* a random positive definite correlation matrix of `K` risk factors
+* `B` borrowers spread over `G` risk groups (every group has at least one borrower)
+* each borrower loads on `F` randomly chosen risk factors (default 3, i.e. sparse weights) with weights in `[0.1, 1)`,
+  `r2` in `[0.05, 0.5)`, `eps` in `[0, 0.6)` and a current rating out of 8 classes (the last one is default) with
+  default probabilities from 0.05% to about 12%
+* 1 to 3 exposures per borrower with notionals between 10,000 and 1,000,000 and an LGD between 20% and 80%
+
+The benchmarks, `examples/timing.rs` and `examples/tail_risk.rs` generate the portfolio in memory. To get it as the
+six input csv files, e.g. to run the binary on it or to compare with another implementation, use
+
+```sh
+# OUTPUT_DIR [K] [G] [B] [F] [seed], defaults 100 5000 10000 3 42
+cargo run --release --example generate_portfolio -- /tmp/synthetic 100 5000 10000
+mkdir -p /tmp/synthetic_out
+cargo run --release -- --input /tmp/synthetic --output /tmp/synthetic_out --num-trials 20000 --chunk-size 1000
+```
+
+Reading the written files back gives the identical portfolio (`tests/synthetic_csv.rs`). Commands to rerun the
+benchmarks (only the Criterion benchmark and the progress overhead example fix their sizes in the code; for the
+timing runs pass the sizes you want):
+
+| Run | Command |
+|-----|---------|
+| Criterion end-to-end benchmark (K=20/B=2,000 and K=100/B=10,000) | `cargo bench --bench simulate_benchmark` |
+| Wall-clock timing, `[trials] [K] [G] [B] [F]` | `cargo run --release --example timing -- 20000 100 5000 10000 3` |
+| Same with 4,000 borrowers in 2,000 risk groups | `cargo run --release --example timing -- 20000 100 2000 4000` |
+| Progress bar overhead (K=100, B=10,000) | `cargo run --release --example progress_overhead -- 20000 5` |
+| Importance sampling vs plain Monte Carlo | `cargo run --release --example tail_risk` |
+
+Timings depend on the machine and the number of threads, so compare runs on the same machine only.
+
 ## Tests
 
 `cargo test --release` runs, among others, regression tests on `data/sample` (`tests/sample_data.rs`) that pin the

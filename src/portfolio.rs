@@ -413,6 +413,11 @@ impl Portfolio {
         self.risk_group.iter()
     }
 
+    /// Correlation (covariance) matrix of the systematic risk factors
+    pub fn cov(&self) -> &Array2<f64> {
+        &self.cov
+    }
+
     /// Lower triangular Cholesky factor of the covariance matrix
     pub fn lower(&self) -> &Array2<f64> {
         &self.lower
