@@ -1,4 +1,5 @@
 pub mod linalg;
+pub mod simd;
 pub mod normal;
 pub mod exposure;
 pub mod borrower;

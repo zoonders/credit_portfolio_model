@@ -4,6 +4,7 @@
 //! * With the same random numbers, a single trial must give the same losses as the reference.
 //! * The two ways to compute the systematic factors (sparse and dense) must agree.
 //! * The result must not depend on the number of threads.
+//! * All instruction sets of the hot loops give the same bits.
 //! * Statistically, the loss distribution must match the reference implementation with its own,
 //!   independent random numbers (the former `Pcg64` streams) and the analytical expected loss.
 
@@ -12,24 +13,30 @@ use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
 use rand_pcg::Pcg64;
 
-use credit_portfolio_model::normal::{seeded, SimRng};
+use credit_portfolio_model::normal::{seeded, NormalRng, SimRng};
+use credit_portfolio_model::simd::{self, SimdLevel};
 use credit_portfolio_model::portfolio::Portfolio;
 use credit_portfolio_model::synthetic::{self, SyntheticConfig};
 
 /// Reference trial: one borrower at a time using the public `Borrower` methods. The systematic
-/// normals are drawn from `rng_sys`, the group and borrower variables from `rng_idio` (group
+/// normals are drawn from `rng_sys`, the group and borrower variables from `idio` (group
 /// variable first, then its borrowers).
-fn reference_trial<R1: Rng, R2: Rng>(pf: &Portfolio, rng_sys: &mut R1, rng_idio: &mut R2) -> Array1<f64> {
+///
+/// With `merge_single`, the group variable of a group with a single borrower is not drawn and
+/// that borrower's asset value is `\sqrt{\rho} y + \sqrt{1-\rho} e_1`, as in the simulation (the
+/// same distribution as the model with its own group variable).
+fn reference_trial<R1: Rng>(pf: &Portfolio, rng_sys: &mut R1, mut idio: impl FnMut() -> f64, merge_single: bool) -> Array1<f64> {
     let mut out = Array1::zeros(pf.num_borrower());
     let n = Array1::from_iter((0..pf.lower().ncols()).map(|_| StandardNormal.sample(rng_sys)));
     let rf = pf.lower().dot(&n);
     let mut index = 0;
     for rg in pf.iter_risk_group() {
-        let e2: f64 = StandardNormal.sample(rng_idio);
+        let single = merge_single && rg.num_borrower() == 1;
+        let e2: f64 = if single { 0.0 } else { idio() };
         for borr in rg.iter_borrower() {
-            let e1: f64 = StandardNormal.sample(rng_idio);
+            let e1: f64 = idio();
             let y = borr.risk_factor(&rf);
-            let z = borr.asset_value(&y, &e1, &e2);
+            let z = if single { borr.rho().sqrt() * y + (1. - borr.rho()).sqrt() * e1 } else { borr.asset_value(&y, &e1, &e2) };
             out[index] = *borr.get_loss(&borr.migration(&z));
             index += 1;
         }
@@ -37,15 +44,21 @@ fn reference_trial<R1: Rng, R2: Rng>(pf: &Portfolio, rng_sys: &mut R1, rng_idio:
     out
 }
 
-/// Reference loss distribution with the former random numbers (one `Pcg64` stream)
+/// Reference loss distribution of the model as written (a group variable for every group) with
+/// the former random numbers (`Pcg64` streams and the `rand_distr` ziggurat)
 fn reference_losses(pf: &Portfolio, num_trials: usize, seed: u64) -> Vec<f64> {
     let mut rng = Pcg64::seed_from_u64(seed);
     let mut rng2 = Pcg64::seed_from_u64(seed ^ 0x5eed);
-    (0..num_trials).map(|_| reference_trial(pf, &mut rng, &mut rng2).sum()).collect()
+    (0..num_trials).map(|_| reference_trial(pf, &mut rng, || StandardNormal.sample(&mut rng2), false).sum()).collect()
 }
 
 fn medium() -> Portfolio {
     synthetic::portfolio(&SyntheticConfig { num_risk_factors: 12, num_risk_groups: 40, num_borrowers: 300, ..Default::default() })
+}
+
+/// Many risk groups with a single borrower, as in portfolios with few connected borrowers
+fn many_groups() -> Portfolio {
+    synthetic::portfolio(&SyntheticConfig { num_risk_factors: 12, num_risk_groups: 240, num_borrowers: 300, ..Default::default() })
 }
 
 #[test]
@@ -56,12 +69,48 @@ fn single_trial_matches_reference() {
     let mut mismatches = 0;
     for _ in 0..200 {
         let a = pf.trial(&mut a_sys, &mut a_idio);
-        let b = reference_trial(&pf, &mut b_sys, &mut b_idio);
+        // `trial` seeds its fast normal generator from the idiosyncratic stream
+        let mut normals = NormalRng::from_rng(&mut b_idio);
+        let b = reference_trial(&pf, &mut b_sys, || normals.normal(), true);
         // Rounding differs (factor loadings are combined in another order), so a borrower whose
         // asset value is within ~1e-15 of a threshold could migrate differently
         mismatches += a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
     }
     assert!(mismatches <= 1, "{mismatches} borrower losses differ");
+}
+
+#[test]
+fn single_trial_matches_reference_with_single_borrower_groups() {
+    let pf = many_groups();
+    assert!(pf.iter_risk_group().filter(|rg| rg.num_borrower() == 1).count() > 150);
+    let (mut a_sys, mut a_idio) = (seeded(5), seeded(6));
+    let (mut b_sys, mut b_idio) = (seeded(5), seeded(6));
+    let mut mismatches = 0;
+    for _ in 0..200 {
+        let a = pf.trial(&mut a_sys, &mut a_idio);
+        let mut normals = NormalRng::from_rng(&mut b_idio);
+        let b = reference_trial(&pf, &mut b_sys, || normals.normal(), true);
+        mismatches += a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
+    }
+    assert!(mismatches <= 1, "{mismatches} borrower losses differ");
+}
+
+#[test]
+fn simd_levels_give_identical_results() {
+    // The hot loops are compiled for several instruction sets and picked at run time: all of
+    // them must give the same losses
+    let pf = many_groups();
+    let mut runs = Vec::new();
+    for level in [SimdLevel::Base, SimdLevel::Avx2, SimdLevel::Avx512] {
+        simd::force_level(level);
+        runs.push(pf.simulate(3_000, 500, 4));
+    }
+    simd::force_level(SimdLevel::Avx512);
+    for (loss, el) in &runs[1..] {
+        assert!(loss.iter().zip(&runs[0].0).all(|(a, b)| a.to_bits() == b.to_bits()));
+        // The chunk sums of the borrowers are added in the order the threads finish
+        assert!(el.iter().zip(runs[0].1.iter()).all(|(a, b)| (a - b).abs() <= 1e-12 * a.abs().max(1.0)));
+    }
 }
 
 #[test]
@@ -122,14 +171,17 @@ fn ks_distance(a: &[f64], b: &[f64]) -> f64 {
 
 #[test]
 fn loss_distribution_matches_reference_statistically() {
-    let pf = medium();
-    let n = 20_000;
-    let (loss, _) = pf.simulate(n, 1_000, 21);
-    let reference = reference_losses(&pf, n, 22);
-    let d = ks_distance(&loss, &reference);
-    // Critical value at the 0.1% level: 1.95 * sqrt(2 / n)
-    let crit = 1.95 * (2.0 / n as f64).sqrt();
-    assert!(d < crit, "KS distance {d} >= {crit}");
+    // The reference draws a group variable for every group with the former generator, so this
+    // also checks the merged variables of single borrower groups and the fast normal generator
+    for (pf, seed) in [(medium(), 21), (many_groups(), 23)] {
+        let n = 20_000;
+        let (loss, _) = pf.simulate(n, 1_000, seed);
+        let reference = reference_losses(&pf, n, seed + 1);
+        let d = ks_distance(&loss, &reference);
+        // Critical value at the 0.1% level: 1.95 * sqrt(2 / n)
+        let crit = 1.95 * (2.0 / n as f64).sqrt();
+        assert!(d < crit, "KS distance {d} >= {crit}");
+    }
 }
 
 #[test]

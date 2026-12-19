@@ -117,7 +117,15 @@ always give the same loss distribution, independent of the number of threads. Ch
 random streams and therefore the individual trials.
 
 Random numbers come from xoshiro256++ with two non-overlapping streams per chunk (one for the systematic risk
-factors, one for the risk group and borrower variables) and the ziggurat normal sampler of `rand_distr`.
+factors, one for the risk group and borrower variables). The systematic normals use the ziggurat sampler of
+`rand_distr`. The risk group and borrower variables, by far the most random numbers, come from a vectorized
+generator seeded from the chunk's second stream: eight xoshiro256++ generators stepped side by side and a ziggurat
+sampler (256 layers, Marsaglia & Tsang) whose fast path is evaluated for 64 numbers at once; the rare rejected ones
+are completed with a scalar xoshiro256++ stream.
+
+The only borrower of a risk group gets one variable `e` instead of its own and the group variable:
+$`\sqrt{1-\epsilon}\,e_1 + \sqrt{\epsilon}\,e_2`$ is then standard normal and independent of everything else, so this
+is the same model with one random number less.
 
 A small synthetic portfolio (3 risk factors, 7 risk groups, 12 borrowers, 5 rating classes) is included in
 `data/sample` and can be used to try the binary:
@@ -167,6 +175,20 @@ data in the cache. Borrowers with identical (normalised) risk factor weights sha
 borrowers with identical migration probabilities share one set of thresholds. Sparse factor weights (a few factors
 per borrower, as given in `risk_factors.csv`) are evaluated as sparse dot products; dense weights use a matrix
 product.
+
+The losses are evaluated for all trials of a batch at once as the loss in the best rating plus the loss increment of
+every migration threshold below the asset value, which vectorizes (unlike a lookup of the loss by rating).
+
+The hot loops (the borrower loop and the normal generator) are compiled for the x86-64 baseline, AVX2 and AVX-512,
+and the best version the CPU supports is chosen at run time, so `cargo install` gives the fast version without
+`RUSTFLAGS="-C target-cpu=native"`. All versions give the same losses bit for bit. `CPM_SIMD=base` or
+`CPM_SIMD=avx2` forces a lower level, e.g. for comparisons.
+
+Where the time goes, for 5,000 borrowers in 4,000 risk groups, 50 factors and 1 to 3 factors per borrower (before
+the changes above): about half for the risk group and borrower normals (9,000 per trial), about 40% for asset
+values, ratings and losses, under 10% for the systematic factors. Since then single borrower groups save about 3,100
+normals per trial, and the generator and loss loop are vectorized: 36.5 to 22 µs per trial on one core, 10.7 to 5.8
+µs per trial on 4 cores (Xeon with AVX-512, best of 3 runs of 100,000 trials).
 
 ## Benchmarks and tests
 `benches/simulate_benchmark.rs` runs `Portfolio::simulate` end to end on deterministic synthetic portfolios

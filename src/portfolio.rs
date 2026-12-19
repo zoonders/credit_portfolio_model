@@ -1,6 +1,6 @@
 use ndarray::{Array1, Array2};
 use crate::linalg::{Cholesky, UPLO};
-use crate::normal::{normal, SimRng};
+use crate::normal::{normal, NormalRng, SimRng};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -39,9 +39,12 @@ pub struct Portfolio {
 struct BorrowerParams {
     /// `\sqrt{\rho}`
     sqrt_rho: f64,
-    /// `\sqrt{1-\rho}\sqrt{1-\epsilon}`, weight of the idiosyncratic variable
+    /// `\sqrt{1-\rho}\sqrt{1-\epsilon}`, weight of the idiosyncratic variable. For the only
+    /// borrower of a risk group `\sqrt{1-\rho}`: its own and the group variable are merged into
+    /// one standard normal variable, which has the same distribution.
     c1: f64,
-    /// `\sqrt{1-\rho}\sqrt{\epsilon}`, weight of the risk group variable
+    /// `\sqrt{1-\rho}\sqrt{\epsilon}`, weight of the risk group variable (`0` for the only
+    /// borrower of a risk group)
     c2: f64,
     /// Index of the factor combination (unique normalised weight vector) of the borrower
     combo: u32,
@@ -135,15 +138,18 @@ impl FlatBorrowers {
     }
 
     fn push_group(&mut self, rg: &risk_group::RiskGroup) {
+        let single = rg.num_borrower() == 1;
         for borr in rg.iter_borrower() {
             let combo = self.combo_id(borr.risk_factor_weights(), borr.norm());
             let (rho, eps) = (borr.rho(), borr.eps());
             assert_eq!(borr.thresholds().len() + 1, borr.losses().len());
+            assert!(borr.thresholds().windows(2).all(|c| c[0] <= c[1]), "Migration thresholds must be sorted");
             let profile = self.profiles.intern(borr.thresholds());
+            let (c1, c2) = if single { ((1. - rho).sqrt(), 0.0) } else { ((1. - rho).sqrt() * (1. - eps).sqrt(), (1. - rho).sqrt() * eps.sqrt()) };
             self.params.push(BorrowerParams {
                 sqrt_rho: rho.sqrt(),
-                c1: (1. - rho).sqrt() * (1. - eps).sqrt(),
-                c2: (1. - rho).sqrt() * eps.sqrt(),
+                c1,
+                c2,
                 combo,
                 profile,
             });
@@ -159,14 +165,20 @@ impl FlatBorrowers {
 }
 
 /// Migration tables padded to the same number of thresholds `w` for all borrowers, built at the
-/// start of a simulation. Padding thresholds are `+inf`, so they never count, which makes the
-/// rating lookup a fixed length, branch-free loop.
+/// start of a simulation. Padding thresholds are `+inf`, so they are never crossed.
+///
+/// The loss of a borrower with asset value `z` is written as the loss in the best rating plus
+/// the loss increment of every threshold below `z`: `L(z) = L_0 + \sum_j 1{c_j < z} (L_{j+1} -
+/// L_j)`. Unlike a table lookup by rating, this is evaluated for all trials of a batch with SIMD
+/// instructions.
 struct Padded {
     w: usize,
     /// `P x w` thresholds of the migration profiles (small, stays in the L1 cache)
     thresholds: Vec<f64>,
-    /// `B x (w + 1)` losses
-    losses: Vec<f64>,
+    /// `B` losses in the best rating
+    base: Vec<f64>,
+    /// `B x w` loss increments when crossing each threshold
+    steps: Vec<f64>,
 }
 
 impl Padded {
@@ -180,12 +192,16 @@ impl Padded {
             thresholds[p * w..p * w + c.len()].copy_from_slice(c);
         }
         let nb = fl.params.len();
-        let mut losses = vec![0.0; nb * (w + 1)];
+        let mut base = vec![0.0; nb];
+        let mut steps = vec![0.0; nb * w];
         for b in 0..nb {
             let l = &fl.losses[fl.loss_start[b]..fl.loss_start[b + 1]];
-            losses[b * (w + 1)..b * (w + 1) + l.len()].copy_from_slice(l);
+            base[b] = l[0];
+            for (j, d) in steps[b * w..].iter_mut().zip(l.windows(2)) {
+                *j = d[1] - d[0];
+            }
         }
-        Self { w, thresholds, losses }
+        Self { w, thresholds, base, steps }
     }
 }
 
@@ -209,6 +225,10 @@ struct Scratch {
     e2: Vec<f64>,
     /// `T` idiosyncratic variables of the current borrower
     e1: Vec<f64>,
+    /// `T` asset values of the current borrower
+    z: Vec<f64>,
+    /// `T` losses of the current borrower
+    loss: Vec<f64>,
     /// `T` weights of the trials in the per-borrower sums (likelihood ratio times tail indicator)
     acc: Vec<f64>,
 }
@@ -385,6 +405,95 @@ struct Plan {
     pad: Padded,
 }
 
+crate::simd::multiversion! {
+    /// Risk group and idiosyncratic variables, migrations and losses of a batch of `T` trials:
+    /// adds the loss of every trial to `out` (which is zeroed first) and the loss of every
+    /// borrower weighted by `acc` to `el`. `y` holds the `U x T` systematic factors.
+    #[allow(clippy::too_many_arguments)]
+    fn idiosyncratic(
+        fl: &FlatBorrowers,
+        pad: &Padded,
+        y: &[f64],
+        acc: &[f64],
+        rng: &mut NormalRng,
+        e1: &mut [f64],
+        e2: &mut [f64],
+        z: &mut [f64],
+        loss: &mut [f64],
+        out: &mut [f64],
+        el: &mut [f64],
+    ) => idiosyncratic_body
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn idiosyncratic_body(
+    fl: &FlatBorrowers,
+    pad: &Padded,
+    y: &[f64],
+    acc: &[f64],
+    rng: &mut NormalRng,
+    e1: &mut [f64],
+    e2: &mut [f64],
+    z: &mut [f64],
+    loss: &mut [f64],
+    out: &mut [f64],
+    el: &mut [f64],
+) {
+    let t_len = out.len();
+    let w = pad.w;
+    assert!(acc.len() == t_len && e1.len() == t_len && e2.len() == t_len && z.len() == t_len && loss.len() == t_len);
+    out.fill(0.0);
+    for gs in fl.group_start.windows(2) {
+        // The only borrower of a group has the group variable merged into its own (`c2 = 0`)
+        if gs[1] - gs[0] > 1 {
+            rng.fill(e2);
+        }
+        for b in gs[0]..gs[1] {
+            rng.fill(e1);
+            let p = &fl.params[b];
+            let y = &y[p.combo as usize * t_len..][..t_len];
+            for ((z, y), e1) in z.iter_mut().zip(y).zip(&*e1) {
+                *z = p.sqrt_rho * y + p.c1 * e1;
+            }
+            if p.c2 != 0.0 {
+                for (z, e2) in z.iter_mut().zip(&*e2) {
+                    *z += p.c2 * e2;
+                }
+            }
+            debug_assert!(z.iter().all(|z| !z.is_nan()), "Only finite values should appear");
+            // Loss in the best rating plus the increment of every threshold below z
+            let c = &pad.thresholds[p.profile as usize * w..][..w];
+            let steps = &pad.steps[b * w..][..w];
+            loss.fill(pad.base[b]);
+            for (&c, &d) in c.iter().zip(steps) {
+                if c == f64::INFINITY {
+                    break;
+                }
+                for (l, &z) in loss.iter_mut().zip(&*z) {
+                    *l += if c < z { d } else { 0.0 };
+                }
+            }
+            for (o, l) in out.iter_mut().zip(&*loss) {
+                *o += l;
+            }
+            // Eight partial sums, so that the sum vectorizes
+            let mut part = [0.0; 8];
+            let (lc, lr) = loss.as_chunks::<8>();
+            let (ac, ar) = acc.as_chunks::<8>();
+            for (l, a) in lc.iter().zip(ac) {
+                for k in 0..8 {
+                    part[k] += l[k] * a[k];
+                }
+            }
+            for (k, (l, a)) in lr.iter().zip(ar).enumerate() {
+                part[k] += l * a;
+            }
+            el[b] += part.iter().sum::<f64>();
+        }
+    }
+}
+
 impl Portfolio {
     /// Create new instance with covariance matrix. The cholesky decomposition will be computed
     pub fn new(cov: Array2<f64>) -> Self {
@@ -480,14 +589,16 @@ impl Portfolio {
             y: vec![0.0; u * batch],
             e2: vec![0.0; batch],
             e1: vec![0.0; batch],
+            z: vec![0.0; batch],
+            loss: vec![0.0; batch],
             acc: vec![1.0; batch],
         }
     }
 
     /// Simulate `out.len()` trials. The systematic normals are drawn from `rng_sys` trial by
     /// trial. The idiosyncratic normals are drawn from `rng_idio` borrower by borrower: per risk
-    /// group first the group variable of all trials of the batch, then for each of its borrowers
-    /// the borrower variable of all trials. The loss of each trial is written to `out` and the
+    /// group first the group variable of all trials of the batch (not for groups with a single
+    /// borrower), then for each of its borrowers the borrower variable of all trials. The loss of each trial is written to `out` and the
     /// loss of every borrower, weighted per trial, summed over the trials is added to `el`.
     ///
     /// The trial weight is the likelihood ratio of the importance sampling `shift` (`1` without),
@@ -500,7 +611,7 @@ impl Portfolio {
         plan: &Plan,
         shift: Option<&MeanShift>,
         rng_sys: &mut SimRng,
-        rng_idio: &mut SimRng,
+        rng_idio: &mut NormalRng,
         s: &mut Scratch,
         out: &mut [f64],
         el: &mut [f64],
@@ -575,47 +686,15 @@ impl Portfolio {
         }
 
         // Idiosyncratic part and migrations
-        let pad = &plan.pad;
-        let w = pad.w;
-        let e2 = &mut s.e2[..t_len];
-        let e1 = &mut s.e1[..t_len];
-        let acc = &s.acc[..t_len];
-        // Local copy, so that the generator state stays in registers
-        let mut rng = rng_idio.clone();
-        out.fill(0.0);
-        for gs in fl.group_start.windows(2) {
-            for x in e2.iter_mut() {
-                *x = normal(&mut rng);
-            }
-            for b in gs[0]..gs[1] {
-                for x in e1.iter_mut() {
-                    *x = normal(&mut rng);
-                }
-                let p = &fl.params[b];
-                let y = &s.y[p.combo as usize * t_len..(p.combo as usize + 1) * t_len];
-                let c = &pad.thresholds[p.profile as usize * w..(p.profile as usize + 1) * w];
-                let losses = &pad.losses[b * (w + 1)..(b + 1) * (w + 1)];
-                let mut el_b = 0.0;
-                for t in 0..t_len {
-                    let z = p.sqrt_rho * y[t] + p.c1 * e1[t] + p.c2 * e2[t];
-                    debug_assert!(!z.is_nan(), "Only finite values should appear");
-                    // Rating class: number of (sorted) thresholds below z, branch-free
-                    let rating: usize = c.chunks_exact(4).map(|a| a.iter().map(|&a| (a < z) as usize).sum::<usize>()).sum();
-                    let loss = losses[rating];
-                    out[t] += loss;
-                    el_b += loss * acc[t];
-                }
-                el[b] += el_b;
-            }
-        }
-        *rng_idio = rng;
+        idiosyncratic(fl, &plan.pad, &s.y[..u * t_len], &s.acc[..t_len], rng_idio, &mut s.e1[..t_len], &mut s.e2[..t_len], &mut s.z[..t_len], &mut s.loss[..t_len], out, el);
         if let Some((previous, _)) = tail {
             debug_assert!(out.iter().zip(previous).all(|(a, b)| a.to_bits() == b.to_bits()), "Repeated run must reproduce the trials");
         }
     }
 
     /// Streams of every chunk: one for the systematic, one for the idiosyncratic random numbers.
-    /// They are `2^128` steps apart within the xoshiro256++ sequence of `seed`.
+    /// They are `2^128` steps apart within the xoshiro256++ sequence of `seed`. The idiosyncratic
+    /// one seeds the [`NormalRng`] of the chunk.
     fn chunk_rngs(seed: u64, num_chunks: usize) -> Vec<(SimRng, SimRng)> {
         let mut base = crate::normal::seeded(seed);
         (0..num_chunks)
@@ -631,10 +710,14 @@ impl Portfolio {
 
     /// Calculate a single trial, i.e. simulate the factor model for all entities within the
     /// portfolio given the correlation structure. The function returns the loss per borrower.
+    ///
+    /// The idiosyncratic and risk group variables are drawn from a [`NormalRng`] seeded from
+    /// `rng_idio`, as for a chunk of one trial in [`Portfolio::simulate`].
     pub fn trial(&self, rng_sys: &mut SimRng, rng_idio: &mut SimRng) -> Array1<f64> {
         let mut s = self.scratch(1);
         let mut out = Array1::zeros(self.num_borrower);
-        self.simulate_batch(&self.plan(None), None, rng_sys, rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, None, 0);
+        let mut rng_idio = NormalRng::from_rng(rng_idio);
+        self.simulate_batch(&self.plan(None), None, rng_sys, &mut rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, None, 0);
         out
     }
 
@@ -764,6 +847,7 @@ impl Portfolio {
             .collect();
 
         jobs.into_par_iter().zip(rngs.into_par_iter()).for_each(|(job, (mut rng_sys, mut rng_idio))| {
+            let mut rng_idio = NormalRng::from_rng(&mut rng_idio);
             let ChunkOut { losses, mut weights, mut normals, previous } = job;
             let mut s = self.scratch(batch);
             let mut loc_borr = vec![0_f64; self.num_borrower];
