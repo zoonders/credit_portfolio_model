@@ -20,20 +20,21 @@ const EXPECTED_LOSS: f64 = 221_430.0;
 
 /// Pinned statistics of the loss distribution for `SEED`, `NUM_TRIALS` and `CHUNK_SIZE`.
 ///
-/// Updated when the random number generation changed (xoshiro256++ streams per chunk, one for
-/// the systematic and one for the idiosyncratic variables, drawn borrower by borrower within a
-/// batch of trials). The model is unchanged: the previous values (mean 219,472, q99 1,652,000,
-/// q99.9 2,275,666) and these agree within Monte Carlo error. With 8 million trials of both
-/// versions the tail probabilities around q99 and q99.9 agree within one standard error.
+/// Updated when the idiosyncratic and risk group variables moved to the vectorized normal
+/// generator (`NormalRng`) and single borrower risk groups got one merged variable. The model is
+/// unchanged: the previous values (mean 222,301, q99 1,679,663, q99.9 2,283,000) and these agree
+/// within Monte Carlo error. With 8 million trials of both versions the tail probabilities
+/// beyond 1,652,000 and 2,275,666 agree within one standard error (1.041% vs 1.047% and 0.1152%
+/// vs 0.1164%, standard errors 0.0036% and 0.0012%).
 const GOLDEN: Stats = Stats {
-    mean: 222_301.1,
-    std_dev: 415_519.981_206_113_24,
-    min: -250_000.0,
+    mean: 224_316.049_999_999_06,
+    std_dev: 412_557.980_248_536_3,
+    min: -283_000.0,
     median: 4_000.0,
-    q90: 809_000.0,
-    q99: 1_679_663.333_333_33,
-    q999: 2_283_000.0,
-    max: 2_856_000.0,
+    q90: 812_000.0,
+    q99: 1_666_000.0,
+    q999: 2_267_665.333_333_323_2,
+    max: 3_009_000.0,
 };
 
 #[derive(Debug, Clone, Copy)]
