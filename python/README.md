@@ -111,6 +111,7 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
 
 * The simulation runs in batches. After every batch the page updates and adds a point to the charts of the results by
   number of trials, with their 95% confidence intervals. The slider goes back to the results after fewer trials
+* The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one
 * The top clients are ranked by their contribution to the expected shortfall, or by expected loss or current value.
   While the simulation runs, the contributions are estimates; they are computed exactly after the last trial. Both need
   extra simulations of the same trials, so a run takes about three times as long as `simulate` alone
