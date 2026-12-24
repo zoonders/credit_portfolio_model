@@ -122,3 +122,43 @@ fn importance_sampling_is_unbiased_and_reduces_variance() {
     assert!(es_sd_is < 0.5 * es_sd_mc, "ES spread {es_sd_is} (IS) vs {es_sd_mc} (MC)");
     assert!(var_sd_is < 0.7 * var_sd_mc, "VaR spread {var_sd_is} (IS) vs {var_sd_mc} (MC)");
 }
+
+#[test]
+fn incremental_var_matches_leaving_out_each_borrower() {
+    let pf = small();
+    let (n, seed) = (1_500, 11);
+    for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
+        // One trial per chunk, so the loss of every borrower in every trial is a run of its own
+        let mut cfg = SimulationConfig::new(n, 1, seed);
+        cfg.shift = shift;
+        let sim = pf.run(&cfg);
+        let borrower: Vec<Vec<f64>> = (0..n)
+            .map(|t| {
+                let one = SimulationConfig { num_trials: 1, ..cfg.clone().with_first_chunk(t) };
+                let run = pf.run(&one);
+                // `expected_loss` is weighted with the likelihood ratio
+                let w = run.weights.map_or(1.0, |w| w[0]);
+                run.expected_loss.iter().map(|l| l / w).collect()
+            })
+            .collect();
+        for level in [0.5, 0.99, 0.999, 0.99999] {
+            let var = sim.distribution().value_at_risk(level);
+            let incremental = pf.incremental_var(&cfg, &sim, level);
+            assert!(incremental.iter().any(|x| *x > 0.0));
+            for b in 0..pf.num_borrower() {
+                let without: Vec<f64> = sim.losses.iter().zip(&borrower).map(|(l, x)| l - x[b]).collect();
+                let expected = var - LossDistribution::new(&without, sim.weights.as_deref()).value_at_risk(level);
+                assert!((incremental[b] - expected).abs() < 1e-6, "borrower {b} at {level}: {} instead of {expected}", incremental[b]);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelled_runs_end_early() {
+    let pf = small();
+    let progress = credit_portfolio_model::progress::Progress::new();
+    progress.cancel();
+    pf.run(&SimulationConfig::new(1_000_000, 1_000, 0).with_progress(progress.clone()));
+    assert_eq!(progress.get(), 0);
+}

@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -52,11 +53,15 @@ MAX_TRIALS = 20_000_000
 MAX_SNAPSHOTS = 300
 MAX_UPLOAD = 1 << 30
 TOP_CLIENTS = 15
+MAX_FOUND = 200
+"""Most clients listed by a search"""
 BINS = 60
 BATCH_SECONDS = 0.4
 """Longest time between two updates the batch size aims at"""
 GROWTH = 0.1
 """Size of a batch relative to the trials so far"""
+INCREMENTAL_GROWTH = 4
+"""The incremental value at risk is updated when the trials grew by this factor, and at the end"""
 Z95 = 1.959964
 """Quantile of the normal distribution for 95% confidence intervals"""
 
@@ -101,6 +106,10 @@ class Snapshot:
     expected_shortfall_error: float
     contributions: NDArray[np.float64]
     """Contributions to the expected shortfall per borrower"""
+    incremental: NDArray[np.float64] | None = None
+    """Incremental value at risk per borrower"""
+    incremental_trials: int = 0
+    """Number of trials `incremental` is based on, which is not updated in every snapshot"""
     final: bool = False
     """The contributions use the final value at risk for all trials, not the one at the time"""
 
@@ -153,6 +162,26 @@ def bin_edges(low: float, high: float, bins: int = BINS) -> NDArray[np.float64]:
     width = next(m * power for m in (1, 2, 2.5, 5, 10) if m * power >= raw * (1 - 1e-9))
     steps = np.arange(math.floor(low / width), math.ceil(high / width) + 1, dtype=np.float64)
     return np.multiply(steps, width, dtype=np.float64)
+
+
+class _Stopped(Exception):
+    pass
+
+
+def client_filter(search: str) -> re.Pattern[str] | None:
+    """Pattern of the client ids of a search, upper and lower case are the same.
+
+    `*` stands for any characters and `?` for a single one. A search without them finds all ids
+    that contain it.
+    """
+    search = search.strip()[:100]
+    if not search:
+        return None
+    if "*" not in search and "?" not in search:
+        search = f"*{search}*"
+    parts = {"*": ".*", "?": "."}
+    pattern = "".join(parts.get(c) or re.escape(c) for c in re.sub(r"\*+", "*", search))
+    return re.compile(rf"(?:{pattern})\Z", re.IGNORECASE | re.DOTALL)
 
 
 class Session:
@@ -293,15 +322,50 @@ class Session:
                 if len(self.history) > MAX_SNAPSHOTS:
                     self.history = self.history[:-1:2] + self.history[-1:]
             rate = batch / (time.perf_counter() - start)
+            if not self._update_incremental(final=False):
+                return False
         return True
+
+    def _update_incremental(self, final: bool) -> bool:
+        """Incremental value at risk of the last snapshot, if it is time for it. In between, the
+        snapshots keep the previous values. `False` if stopped before the end"""
+        sim = self._sim
+        assert sim is not None
+        n = sim.num_trials
+        if self.history[-1].incremental_trials == 0 and len(self.history) > 1:
+            previous = self.history[-2]
+            self._change_last(incremental=previous.incremental, incremental_trials=previous.incremental_trials)
+        known = self.history[-1].incremental_trials
+        if known == n or not final and (n < INCREMENTAL_GROWTH * known or n == self.settings.trials):
+            return True
+
+        def callback(share: float) -> None:
+            self.refined = share
+            if self._stop.is_set():
+                raise _Stopped
+
+        self.refined, self.status = 0.0, "incremental"
+        try:
+            values = sim.incremental_value_at_risk(self.settings.level, callback=callback)
+        except _Stopped:
+            return False
+        self._change_last(incremental=values, incremental_trials=n)
+        self.status = "running"
+        return True
+
+    def _change_last(self, **changes: Any) -> None:
+        with self._lock:
+            self.history[-1] = replace(self.history[-1], **changes)
 
     def _refine(self) -> bool:
         """Exact contributions with the final value at risk for all trials"""
         sim, level = self._sim, self.settings.level
         assert sim is not None
+        if not self._update_incremental(final=True):
+            return False
         if self.history[-1].final:
             return True
-        self.status = "refining"
+        self.refined, self.status = 0.0, "refining"
         total = sim.num_trials
         part = math.ceil(total / 50 / CHUNK_SIZE) * CHUNK_SIZE
         tail = np.zeros(len(self._ids))
@@ -310,15 +374,18 @@ class Session:
                 return False
             tail += sim.tail_losses(level, first_trial=first, num_trials=min(part, total - first))
             self.refined = min(1.0, (first + part) / total)
-        with self._lock:
-            self._tail = tail
-            self.history[-1] = replace(self.history[-1], contributions=tail / ((1 - level) * total), final=True)
+        self._tail = tail
+        self._change_last(contributions=tail / ((1 - level) * total), final=True)
         return True
 
     # State for the page
 
-    def state(self, trials: int | None = None, rank: str = "contribution") -> dict[str, Any]:
-        """Everything the page shows, as of the snapshot closest to `trials` (default: the last)"""
+    def state(self, trials: int | None = None, rank: str = "contribution", search: str = "") -> dict[str, Any]:
+        """Everything the page shows, as of the snapshot closest to `trials` (default: the last).
+
+        The clients are the first ones by `rank` out of those that match `search`, see
+        `client_filter`.
+        """
         with self._lock:
             cfg, pf, history, sim, edges = self.settings, self.portfolio, self.history, self._sim, self._edges
             out: dict[str, Any] = {
@@ -348,25 +415,42 @@ class Session:
             snapshot = None
             if sim is not None and history:
                 snapshot = history[-1] if trials is None else min(history, key=lambda s: abs(s.trials - trials))
-            clients = self._clients(snapshot, rank)
+            clients = self._clients(snapshot, rank, client_filter(search))
         if sim is None or snapshot is None:
             return out
         out["view"] = {
             "trials": snapshot.trials,
-            "clients": clients,
+            **clients,
+            "incremental_trials": snapshot.incremental_trials,
             "final": snapshot.final,
             "histogram": self._histogram(sim, snapshot.trials, edges),
         }
         return out
 
-    def _clients(self, snapshot: Snapshot | None, rank: str) -> list[dict[str, Any]]:
+    def _clients(self, snapshot: Snapshot | None, rank: str, pattern: re.Pattern[str] | None) -> dict[str, Any]:
         if snapshot is None:
-            return []
-        columns = {"contribution": snapshot.contributions, "expected_loss": self._expected_loss, "value": self._value}
+            return {}
+        columns: dict[str, NDArray[np.float64] | None] = {
+            "contribution": snapshot.contributions,
+            "incremental": snapshot.incremental,
+            "expected_loss": self._expected_loss,
+            "value": self._value,
+        }
         if rank not in columns:
             raise ValueError(f"rank must be one of {', '.join(columns)}")
-        top = np.argsort(-columns[rank], kind="stable")[:TOP_CLIENTS]
-        return [{"id": self._ids[b]} | {name: float(c[b]) for name, c in columns.items()} for b in top]
+        by = columns[rank]
+        order = np.arange(len(self._ids)) if by is None else np.argsort(-by, kind="stable")
+        found = [(i, b) for i, b in enumerate(order.tolist(), 1) if pattern is None or pattern.match(self._ids[b])]
+        shown = found[: TOP_CLIENTS if pattern is None else MAX_FOUND]
+        return {
+            "clients": [
+                {"position": i, "id": self._ids[b]}
+                | {name: None if c is None else float(c[b]) for name, c in columns.items()}
+                for i, b in shown
+            ],
+            "found": len(found),
+            "found_contribution": float(snapshot.contributions[[b for _, b in found]].sum()),
+        }
 
     def _histogram(self, sim: Simulation, trials: int, edges: NDArray[np.float64]) -> dict[str, Any]:
         """Distribution of the first `trials` trials, kept for the next request"""
@@ -397,7 +481,7 @@ class _Handler(BaseHTTPRequestHandler):
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             try:
                 trials = int(query["trials"]) if "trials" in query else None
-                self._json(200, self.server.session.state(trials, query.get("rank", "contribution")))
+                self._json(200, self.server.session.state(trials, query.get("rank", "contribution"), query.get("search", "")))
             except ValueError as e:
                 self._json(400, {"error": str(e)})
         else:

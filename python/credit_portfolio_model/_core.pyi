@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from os import PathLike
 from typing import final
 
@@ -172,6 +172,21 @@ class Simulation:
         """Contributions of the borrowers to the expected shortfall at `level`.
 
         Simulates the same trials a second time, so it takes about as long as `simulate`.
+        """
+
+    def incremental_value_at_risk(
+        self,
+        level: float,
+        *,
+        progress: bool = False,
+        callback: Callable[[float], object] | None = None,
+    ) -> NDArray[np.float64]:
+        """Value at risk minus the value at risk of the portfolio without the borrower.
+
+        One value per borrower, in the order of `borrower_ids`. Both use the same trials, which are
+        simulated a second time. Unlike `es_contributions`, the values do not add up to the risk
+        of the portfolio. `callback` is called about every 50 ms with the finished share of the
+        work; an exception in it, or Ctrl-C, ends the computation.
         """
 
 @final

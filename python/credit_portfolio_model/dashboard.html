@@ -51,9 +51,9 @@ progress::-webkit-progress-value { background: var(--series); }
 progress::-moz-progress-bar { background: var(--series); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; }
 .tile .value { font-size: 28px; font-weight: 600; line-height: 1.25; }
-.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-@media (max-width: 960px) { .two, .three { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 960px) { .three { grid-template-columns: minmax(0, 1fr); } }
 svg { display: block; width: 100%; overflow: visible; }
 svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .grid { stroke: var(--grid); } .axis { stroke: var(--axis); }
@@ -67,11 +67,15 @@ table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nu
 th { font-weight: 400; color: var(--ink-2); font-size: 13px; }
 th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
-.clients td:first-child { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
-.clients .plot { width: 34%; padding-right: 0; }
+.clients td:nth-child(2) { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.clients th:nth-child(2), .clients td:nth-child(2) { text-align: left; }
+.clients .plot { width: 30%; min-width: 60px; padding-right: 0; }
 .clients .plot div { height: 14px; background: var(--series); border-radius: 0 4px 4px 0; }
 .scroll { overflow: auto; max-height: 320px; }
-.clients-scroll { overflow-x: auto; }
+.clients-scroll { overflow: auto; max-height: 540px; }
+.clients thead th { position: sticky; top: 0; background: var(--surface); }
+#search { width: 100%; }
+#found { margin: 8px 0; }
 summary { cursor: pointer; color: var(--ink-2); margin-top: 8px; }
 #tip { position: fixed; pointer-events: none; z-index: 1; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
 #tip div { color: var(--ink-2); } #tip b { color: var(--ink); }
@@ -122,7 +126,7 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
   <div id="results" hidden>
     <div style="display:grid;gap:16px">
       <section class="tiles" id="tiles"></section>
-      <div class="two">
+      <div class="stack">
         <section class="card">
           <div class="row spread">
             <h2>Loss distribution</h2>
@@ -138,12 +142,15 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
             <h2>Top clients</h2>
             <label class="check">Rank by <select id="rank">
               <option value="contribution">Risk contribution</option>
+              <option value="incremental">Incremental VaR</option>
               <option value="expected_loss">Expected loss</option>
               <option value="value">Current value</option>
             </select></label>
           </div>
-          <p class="muted" id="clients-note"></p>
+          <input type="search" id="search" maxlength="100" autocomplete="off" spellcheck="false" aria-label="Search all clients" placeholder="Search all clients, e.g. B00*7 or B?1">
+          <p class="muted" id="found" role="status"></p>
           <div class="clients-scroll"><table class="clients" id="clients"></table></div>
+          <p class="muted" id="clients-note" style="margin-top:8px"></p>
         </section>
       </div>
       <section class="card">
@@ -161,7 +168,7 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
 "use strict";
 const $ = id => document.getElementById(id);
 const FILES = ["correlation_matrix.csv", "borrower.csv", "risk_factors.csv", "transition_probabilities.csv", "exposures.csv", "valuations.csv"];
-const BUSY = ["running", "calibrating", "refining"];
+const BUSY = ["running", "calibrating", "incremental", "refining"];
 const Z95 = 1.959964;
 let state = null;      // last answer of the server
 let selected = null;   // number of trials chosen with the slider, null: latest
@@ -225,7 +232,7 @@ function hover(svg, key, show, leave) {
 
 function drawHistogram(view, stats) {
   const box = $("histogram"), { edges, mass, beyond, max } = view.histogram;
-  const W = Math.max(280, box.clientWidth), H = W > 480 ? 440 : 330, log = $("log").checked, m = { l: log ? 76 : 52, r: 12, t: 62, b: 42 };
+  const W = Math.max(280, box.clientWidth), H = W > 480 ? 380 : 330, log = $("log").checked, m = { l: log ? 76 : 52, r: 12, t: 62, b: 42 };
   const x0 = edges[0], x1 = edges[edges.length - 1];
   const x = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
   const top = Math.max(...mass) || 1;
@@ -345,18 +352,26 @@ function drawTiles(stats) {
 }
 
 function drawClients(view, stats) {
-  const rank = $("rank").value, columns = [["contribution", "Risk contribution"], ["expected_loss", "Expected loss"], ["value", "Current value"]];
+  const rank = $("rank").value, columns = [["contribution", "Risk contribution"], ["incremental", "Incremental VaR"], ["expected_loss", "Expected loss"], ["value", "Current value"]];
   const top = Math.max(...view.clients.map(c => c[rank]), 0) || 1;
-  const head = ["Client", "", ...columns.map(c => c[1]), "Share of risk"];
+  const head = ["#", "Client", "", ...columns.map(c => c[1]), "Share of risk"];
   table($("clients"), head, view.clients.map(c => {
     const bar = el("div");
     bar.style.width = 100 * Math.max(0, c[rank]) / top + "%";
-    return [c.id, bar, ...columns.map(([k]) => amount(c[k])), stats.es > 0 ? shareFormat.format(c.contribution / stats.es) : ""];
+    return [full.format(c.position), c.id, bar, ...columns.map(([k]) => c[k] === null ? "" : amount(c[k])), stats.es > 0 ? shareFormat.format(c.contribution / stats.es) : ""];
   }));
-  for (const tr of $("clients").rows) tr.cells[1].className = "plot";
-  for (const tr of $("clients").tBodies[0].rows) tr.cells[0].title = tr.cells[0].textContent;
+  for (const tr of $("clients").rows) tr.cells[2].className = "plot";
+  for (const tr of $("clients").tBodies[0].rows) tr.cells[1].title = tr.cells[1].textContent;
   $("clients-note").textContent = `Risk contribution: average loss of the client in the worst ${percent(1 - state.settings.level)} of the trials. All clients add up to the expected shortfall.`
-    + (view.final ? "" : " These are preliminary estimates.");
+    + (view.final ? "" : " These are preliminary estimates.")
+    + " Incremental VaR: value at risk of the portfolio minus the one without the client"
+    + (view.incremental_trials && view.incremental_trials !== view.trials ? `, here after ${full.format(view.incremental_trials)} trials.` : ".");
+  const total = state.portfolio.borrowers, searching = $("search").value.trim() !== "";
+  $("found").textContent = !searching ? `The first ${full.format(view.clients.length)} of ${full.format(total)} clients`
+    : !view.found ? "No client matches. * stands for any characters, ? for a single one."
+    : `${full.format(view.found)} of ${full.format(total)} clients match`
+      + (stats.es > 0 ? `, together ${shareFormat.format(view.found_contribution / stats.es)} of the risk` : "")
+      + (view.found > view.clients.length ? `. The first ${full.format(view.clients.length)} are listed` : "");
 }
 
 function draw() {
@@ -373,10 +388,11 @@ function draw() {
   $("progress").hidden = !last && !busy;
   $("results").hidden = !view;
   const done = last ? last.trials : 0;
-  $("bar").value = status === "refining" ? state.refined : done / settings.trials;
+  $("bar").value = ["refining", "incremental"].includes(status) ? state.refined : done / settings.trials;
   $("status").textContent = {
     calibrating: "Preparing importance sampling",
     running: `Simulating: ${full.format(done)} of ${full.format(settings.trials)} trials` + (last ? `, ${compact(done / last.seconds)} per second` : ""),
+    incremental: `${full.format(done)} trials simulated. Computing the incremental VaR of every client`,
     refining: `${full.format(done)} trials simulated. Computing the final risk contributions`,
     paused: `Paused after ${full.format(done)} of ${full.format(settings.trials)} trials`,
     done: `Finished: ${full.format(done)} trials`,
@@ -449,6 +465,7 @@ async function send(command, data) {
 async function refresh() {
   const id = ++requests, query = new URLSearchParams({ rank: $("rank").value });
   if (selected !== null) query.set("trials", selected);
+  if ($("search").value.trim()) query.set("search", $("search").value);
   let answer;
   try {
     answer = await (await fetch(`/api/state?${query}`)).text();
@@ -533,6 +550,7 @@ $("slider").oninput = () => {
 };
 $("latest").onclick = () => { selected = null; refresh(); };
 $("rank").onchange = refresh;
+$("search").oninput = refresh;
 $("log").onchange = draw;
 document.querySelectorAll("details").forEach(d => d.ontoggle = draw);
 addEventListener("resize", () => { if (state) draw(); });

@@ -44,6 +44,9 @@ sim.expected_shortfall(0.999)
 
 contributions = sim.es_contributions(0.99)
 dict(zip(contributions.borrower_ids, contributions.values))
+
+# VaR of the portfolio minus VaR of the portfolio without the borrower, for every borrower
+dict(zip(sim.borrower_ids, sim.incremental_value_at_risk(0.99)))
 ```
 
 Or build it in Python:
@@ -112,9 +115,12 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
 * The simulation runs in batches. After every batch the page updates and adds a point to the charts of the results by
   number of trials, with their 95% confidence intervals. The slider goes back to the results after fewer trials
 * The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one
-* The top clients are ranked by their contribution to the expected shortfall, or by expected loss or current value.
-  While the simulation runs, the contributions are estimates; they are computed exactly after the last trial. Both need
-  extra simulations of the same trials, so a run takes about three times as long as `simulate` alone
+* The top clients are ranked by their contribution to the expected shortfall, or by incremental VaR, expected loss or
+  current value. The search looks through all clients: `*` stands for any characters and `?` for a single one, without
+  them it finds all ids that contain the text
+* While the simulation runs, the contributions are estimates and the incremental VaR is updated only now and then. Both
+  are computed exactly after the last trial. This needs extra simulations of the same trials, so a run takes four to
+  five times as long as `simulate` alone
 * The results are those of `simulate` with the same seed and `chunk_size=1_000`
 * A simulation can be paused, and continued with more trials
 * The page is served by Python itself, without further packages or internet access, and only to this computer.
@@ -128,4 +134,4 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
 * The arrays of a simulation are read-only views without a copy, use `.copy()` to modify them
 * The simulation uses all cores and releases the GIL. The environment variable `RAYON_NUM_THREADS` limits the number
   of threads. A running simulation cannot be interrupted with Ctrl-C before it is finished, except by simulating in
-  steps with `extend`; `progress=True` shows a progress bar in the terminal
+  steps with `extend` (`incremental_value_at_risk` can always be interrupted); `progress=True` shows a progress bar in the terminal

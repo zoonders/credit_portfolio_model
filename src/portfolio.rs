@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::incremental::{Recorder, SortedTrials};
 use crate::progress::Progress;
 use crate::risk_group;
 use crate::risk_measures::{LossDistribution, TailSplit};
@@ -17,6 +18,9 @@ const MAX_BATCH: usize = 64;
 /// The systematic factors are computed by a dense matrix product instead of sparse dot products
 /// if the sparse representation needs more than this fraction of the dense operations
 const DENSE_FRACTION: f64 = 0.25;
+/// Rating classes (2 bytes each) kept at once for the incremental value at risk. If more are
+/// needed, the trials are simulated several times
+const MAX_RECORDED: usize = 1 << 28;
 
 /// Defines a portfolio that handles the simulation and correlation structure
 pub struct Portfolio {
@@ -446,6 +450,7 @@ crate::simd::multiversion! {
         loss: &mut [f64],
         out: &mut [f64],
         el: &mut [f64],
+        record: Option<(&Recorder, &[u32])>,
     ) => idiosyncratic_body
 }
 
@@ -463,6 +468,7 @@ fn idiosyncratic_body(
     loss: &mut [f64],
     out: &mut [f64],
     el: &mut [f64],
+    record: Option<(&Recorder, &[u32])>,
 ) {
     let t_len = out.len();
     let w = pad.w;
@@ -500,6 +506,9 @@ fn idiosyncratic_body(
             }
             for (o, l) in out.iter_mut().zip(&*loss) {
                 *o += l;
+            }
+            if let Some((recorder, ranks)) = record {
+                recorder.record(b, ranks, z, c);
             }
             // Eight partial sums, so that the sum vectorizes
             let mut part = [0.0; 8];
@@ -629,6 +638,7 @@ impl Portfolio {
     /// written to `weights` if given. With `tail`, the weight is multiplied by the tail indicator
     /// of the trial's loss in an earlier run of the same trials, so `el` sums the borrower losses
     /// in the tail only. `normals` receives the (shifted) iid systematic normals, trial-major.
+    /// `record` keeps rating classes, given with the ranks of the trials.
     #[allow(clippy::too_many_arguments)]
     fn simulate_batch(
         &self,
@@ -643,6 +653,7 @@ impl Portfolio {
         normals: Option<&mut [f64]>,
         tail: Option<(&[f64], &TailSplit)>,
         offset: usize,
+        record: Option<(&Recorder, &[u32])>,
     ) {
         let fl = &self.flat;
         let (k, u, t_len) = (self.risk_factors, fl.num_combos(), out.len());
@@ -710,7 +721,7 @@ impl Portfolio {
         }
 
         // Idiosyncratic part and migrations
-        idiosyncratic(fl, &plan.pad, &s.y[..u * t_len], &s.acc[..t_len], rng_idio, &mut s.e1[..t_len], &mut s.e2[..t_len], &mut s.z[..t_len], &mut s.loss[..t_len], out, el);
+        idiosyncratic(fl, &plan.pad, &s.y[..u * t_len], &s.acc[..t_len], rng_idio, &mut s.e1[..t_len], &mut s.e2[..t_len], &mut s.z[..t_len], &mut s.loss[..t_len], out, el, record);
         if let Some((previous, _)) = tail {
             debug_assert!(out.iter().zip(previous).all(|(a, b)| a.to_bits() == b.to_bits()), "Repeated run must reproduce the trials");
         }
@@ -743,7 +754,7 @@ impl Portfolio {
         let mut s = self.scratch(1);
         let mut out = Array1::zeros(self.num_borrower);
         let mut rng_idio = NormalRng::from_rng(rng_idio);
-        self.simulate_batch(&self.plan(None), None, rng_sys, &mut rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, None, 0);
+        self.simulate_batch(&self.plan(None), None, rng_sys, &mut rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, None, 0, None);
         out
     }
 
@@ -764,7 +775,7 @@ impl Portfolio {
 
     /// Simulate the trials of `cfg`, with importance sampling if `cfg.shift` is set
     pub fn run(&self, cfg: &SimulationConfig) -> Simulation {
-        let (losses, weights, el, _) = self.run_inner(cfg, None, false);
+        let (losses, weights, el, _) = self.run_inner(cfg, None, false, None);
         let mut expected_loss = Array1::from(el);
         expected_loss /= cfg.num_trials.max(1) as f64;
         Simulation { losses, weights, expected_loss }
@@ -794,8 +805,41 @@ impl Portfolio {
     /// The tail can come from a longer run that `cfg` is only a part of, so the contributions of
     /// a run can be summed up piece by piece.
     pub fn tail_losses(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit) -> Array1<f64> {
-        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false);
+        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false, None);
         Array1::from(el)
+    }
+
+    /// Incremental value at risk of every borrower in portfolio order: the value at risk of the
+    /// portfolio at `level` minus the one of the portfolio without the borrower. `sim` must be the
+    /// result of [`Portfolio::run`] with the same `cfg`.
+    ///
+    /// Both use the same trials, which are simulated a second time for this (for small portfolios
+    /// with very many trials several times, to limit the memory). The values do not add up to the value at risk.
+    pub fn incremental_var(&self, cfg: &SimulationConfig, sim: &Simulation, level: f64) -> Array1<f64> {
+        assert_eq!(sim.losses.len(), cfg.num_trials, "Simulation does not match the configuration");
+        let var = sim.distribution().value_at_risk(level);
+        let trials = SortedTrials::new(&sim.losses, sim.weights.as_deref());
+        let fl = &self.flat;
+        let losses = |b: usize| &fl.losses[fl.loss_start[b]..fl.loss_start[b + 1]];
+        assert!((0..self.num_borrower).all(|b| losses(b).len() <= usize::from(u16::MAX)), "Too many rating classes");
+        let bands: Vec<_> = (0..self.num_borrower).map(|b| trials.band(var, losses(b))).collect();
+
+        let mut out = Vec::with_capacity(self.num_borrower);
+        while out.len() < self.num_borrower && !cfg.progress.as_ref().is_some_and(Progress::is_cancelled) {
+            // As many borrowers as fit into the memory limit, at least one
+            let first = out.len();
+            let mut size = 0;
+            let count = bands[first..].iter().take_while(|b| {
+                size += b.len();
+                size <= MAX_RECORDED
+            });
+            let last = first + count.count().max(1);
+            let recorder = Recorder::new(&trials, first, &bands[first..last]);
+            self.run_inner(cfg, None, false, Some(&recorder));
+            out.par_extend((first..last).into_par_iter().map(|b| var - trials.value_at_risk_without(level, bands[b].clone(), recorder.class(b), losses(b))));
+        }
+        out.resize(self.num_borrower, f64::NAN);
+        Array1::from(out)
     }
 
     /// Cross-entropy calibration of the importance sampling shift for the tail at `cal.level`.
@@ -814,7 +858,7 @@ impl Portfolio {
             let seed = cal.seed.wrapping_add((it as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
             let mut cfg = SimulationConfig::new(cal.pilot_trials, chunk_size, seed).with_shift(shift.clone());
             cfg.progress = cal.progress.clone();
-            let (losses, weights, _, normals) = self.run_inner(&cfg, None, true);
+            let (losses, weights, _, normals) = self.run_inner(&cfg, None, true, None);
             let (weights, normals) = (weights.unwrap(), normals.unwrap());
             let target = LossDistribution::new(&losses, Some(&weights)).value_at_risk(cal.level);
             let raw = LossDistribution::new(&losses, None).value_at_risk(1.0 - cal.rare_fraction);
@@ -843,7 +887,7 @@ impl Portfolio {
     /// Simulate all chunks of `cfg` in parallel. Returns the losses, the likelihood ratios (with
     /// a shift), the per-borrower sums and, if `want_normals`, the iid systematic normals.
     #[allow(clippy::type_complexity)]
-    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
+    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool, record: Option<&Recorder>) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
         let num_trials = cfg.num_trials;
         let chunk_size = cfg.chunk_size.max(1);
         let k = self.risk_factors;
@@ -881,14 +925,14 @@ impl Portfolio {
             })
             .collect();
 
-        jobs.into_par_iter().zip(rngs.into_par_iter()).for_each(|(job, (mut rng_sys, mut rng_idio))| {
+        jobs.into_par_iter().zip(rngs.into_par_iter()).enumerate().for_each(|(chunk, (job, (mut rng_sys, mut rng_idio)))| {
             let mut rng_idio = NormalRng::from_rng(&mut rng_idio);
             let ChunkOut { losses, mut weights, mut normals, previous } = job;
             let mut s = self.scratch(batch);
             let mut loc_borr = vec![0_f64; self.num_borrower];
             let len = losses.len();
             let mut start = 0;
-            while start < len {
+            while start < len && !cfg.progress.as_ref().is_some_and(Progress::is_cancelled) {
                 let end = (start + batch).min(len);
                 self.simulate_batch(
                     &plan,
@@ -902,6 +946,7 @@ impl Portfolio {
                     normals.as_deref_mut().map(|n| &mut n[start * k..end * k]),
                     tail.map(|(_, split)| (&previous.unwrap()[start..end], split)),
                     start,
+                    record.map(|r| (r, r.ranks(chunk * chunk_size + start..chunk * chunk_size + end))),
                 );
                 if let Some(p) = &cfg.progress {
                     p.add(end - start);

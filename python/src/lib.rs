@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use credit_portfolio_model::borrower::Borrower;
 use credit_portfolio_model::exposure::Exposure;
@@ -20,7 +22,7 @@ use credit_portfolio_model::input;
 use ndarray::Array2;
 use numpy::ndarray::aview1;
 use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArrayLike1, PyArrayLike2, PyArrayLikeDyn, PyArrayMethods};
-use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
+use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::PyClass;
 use pyo3::prelude::*;
 
@@ -512,6 +514,41 @@ impl Simulation {
             self.model.portfolio.es_contributions(&cfg, &self.result, level)
         });
         Ok(Contributions { model: self.model.clone(), result })
+    }
+
+    #[pyo3(signature = (level, *, progress = false, callback = None))]
+    fn incremental_value_at_risk<'py>(&self, py: Python<'py>, level: f64, progress: bool, callback: Option<Py<PyAny>>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        check_level("level", level)?;
+        let values = py.detach(|| {
+            let total = self.cfg.num_trials as u64;
+            let bar = ProgressBar::start("Incremental VaR", total, progress);
+            let counter = bar.progress();
+            let cfg = self.cfg.clone().with_progress(counter.clone());
+            let (send, receive) = channel();
+            std::thread::scope(|s| {
+                s.spawn(move || send.send(self.model.portfolio.incremental_var(&cfg, &self.result, level)));
+                // This thread stays responsive to Ctrl-C and the callback
+                loop {
+                    match receive.recv_timeout(Duration::from_millis(50)) {
+                        Ok(values) => return Ok(values),
+                        Err(RecvTimeoutError::Disconnected) => return Err(PyRuntimeError::new_err("the computation failed")),
+                        Err(RecvTimeoutError::Timeout) => {
+                            let called = Python::attach(|py| {
+                                py.check_signals()?;
+                                // Several passes over the trials are possible
+                                let done = (counter.get() as f64 / total as f64).min(1.0);
+                                callback.as_ref().map_or(Ok(()), |f| f.call1(py, (done,)).map(|_| ()))
+                            });
+                            if let Err(e) = called {
+                                counter.cancel();
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            })
+        })?;
+        Ok(values.to_vec().into_pyarray(py))
     }
 
     fn __repr__(&self) -> String {

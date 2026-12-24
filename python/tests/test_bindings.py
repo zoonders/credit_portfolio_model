@@ -136,6 +136,8 @@ def test_same_results_as_binary(sample, tmp_path, importance_sampling):
     out = rows(tmp_path / "risk_contributions.csv")
     assert contributions.borrower_ids == [r["borrower_id"] for r in out]
     np.testing.assert_allclose(contributions.values, [float(r["es_contribution"]) for r in out], rtol=1e-9)
+    incremental = sim.incremental_value_at_risk(0.99)
+    np.testing.assert_allclose(incremental, [float(r["incremental_var"]) for r in out], rtol=1e-9, atol=1e-6)
     np.testing.assert_allclose(sim.borrower_expected_loss, [float(r["expected_loss"]) for r in out], rtol=1e-9)
 
 
@@ -152,6 +154,35 @@ def test_risk_measures_match_numpy(sample):
     assert contributions.value_at_risk == sim.value_at_risk(0.99)
     assert contributions.expected_shortfall == sim.expected_shortfall(0.99)
     assert contributions.values.sum() == pytest.approx(sim.expected_shortfall(0.99))
+
+
+def test_incremental_value_at_risk(sample):
+    # Agrees with separate simulations of the portfolios without each borrower
+    correlation, borrowers = sample_input()
+    sim = sample.simulate(400_000, seed=1)
+    incremental = dict(zip(sim.borrower_ids, sim.incremental_value_at_risk(0.99)))
+    for b in borrowers:
+        rest = cpm.Portfolio(correlation, [x for x in borrowers if x is not b])
+        expected = sim.value_at_risk(0.99) - rest.simulate(400_000, seed=2).value_at_risk(0.99)
+        assert incremental[b.id] == pytest.approx(expected, abs=0.02 * sim.value_at_risk(0.99))
+
+    # Without the only borrower nothing is left
+    alone = cpm.Portfolio([[1.0]], [borrower()]).simulate(10_000)
+    assert alone.incremental_value_at_risk(0.99) == [alone.value_at_risk(0.99)] == [60.0]
+
+
+def test_incremental_value_at_risk_can_be_stopped():
+    sim = cpm.Portfolio.synthetic().simulate(300_000)
+    shares = []
+
+    def callback(share):
+        shares.append(share)
+        if len(shares) == 3:
+            raise InterruptedError("enough")
+
+    with pytest.raises(InterruptedError, match="enough"):
+        sim.incremental_value_at_risk(0.99, callback=callback)
+    assert len(shares) == 3 and 0 <= shares[0] <= shares[2] < 1
 
 
 def test_importance_sampling_agrees_with_plain_monte_carlo():
@@ -243,6 +274,6 @@ def test_invalid_simulation(sample):
     with pytest.raises(ValueError, match="level"):
         sample.calibrate_shift(99.9)
     sim = sample.simulate(10)
-    for f in (sim.value_at_risk, sim.expected_shortfall, sim.es_contributions):
+    for f in (sim.value_at_risk, sim.expected_shortfall, sim.es_contributions, sim.incremental_value_at_risk):
         with pytest.raises(ValueError, match="level"):
             f(1.0)

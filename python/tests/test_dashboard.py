@@ -73,6 +73,11 @@ def test_dashboard_equals_a_single_run(sample):
     assert last.final
     assert last.value_at_risk == sim.value_at_risk(0.99)
     np.testing.assert_allclose(last.contributions, sim.es_contributions(0.99).values, rtol=1e-9)
+    assert last.incremental_trials == 100_000
+    np.testing.assert_array_equal(last.incremental, sim.incremental_value_at_risk(0.99))
+    # Updated now and then before
+    updates = [s.incremental_trials for s in session.history]
+    assert updates == sorted(updates) and updates[0] == CHUNK_SIZE and 3 <= len(set(updates)) <= 6
 
     trials = [s.trials for s in session.history]
     assert trials == sorted(set(trials))
@@ -92,6 +97,7 @@ def test_top_clients(sample):
     session = finished(sample, trials=20_000)
     for rank, values in (
         ("contribution", session.history[-1].contributions),
+        ("incremental", session.history[-1].incremental),
         ("expected_loss", sample.borrower_expected_loss),
         ("value", sample.borrower_value),
     ):
@@ -99,8 +105,51 @@ def test_top_clients(sample):
         order = np.argsort(-values, kind="stable")[: dashboard.TOP_CLIENTS]
         assert [c["id"] for c in clients] == [sample.borrower_ids[b] for b in order]
         assert [c[rank] for c in clients] == list(values[order])
+        # A search keeps the order and the position among all clients
+        view = session.state(rank=rank, search="b?1")["view"]
+        expected = [(i, sample.borrower_ids[b]) for i, b in enumerate(order, 1) if sample.borrower_ids[b] in ("B01", "B11")]
+        assert [(c["position"], c["id"]) for c in view["clients"]] == expected
+        assert view["found"] == 2
+        members = [sample.borrower_ids.index(b) for b in ("B01", "B11")]
+        assert view["found_contribution"] == pytest.approx(session.history[-1].contributions[members].sum())
+    assert session.state(search="nothing")["view"]["clients"] == []
     with pytest.raises(ValueError, match="rank"):
         session.state(rank="id")
+
+
+def test_search_covers_all_clients():
+    session = finished(cpm.Portfolio.synthetic(num_risk_factors=5, num_risk_groups=100, num_borrowers=300), trials=2_000)
+    everything = session.state()["view"]
+    assert (len(everything["clients"]), everything["found"]) == (dashboard.TOP_CLIENTS, 300)
+    view = session.state(search="*")["view"]
+    assert (len(view["clients"]), view["found"]) == (dashboard.MAX_FOUND, 300)
+    for b in session.portfolio.borrower_ids[::50]:
+        assert [c["id"] for c in session.state(search=b)["view"]["clients"]] == [b]
+
+
+@pytest.mark.parametrize(
+    ("search", "found"),
+    [
+        ("acme", ["ACME AG", "Old Acme"]),
+        ("acme*", ["ACME AG"]),
+        ("*acme", ["Old Acme"]),
+        ("*a*e*", ["ACME AG", "Old Acme"]),
+        ("B?", ["B1"]),
+        (" b1 ", ["B1", "B12"]),
+        ("**", ["ACME AG", "Old Acme", "B1", "B12", "C[1].x"]),
+        ("[1].", ["C[1].x"]),
+        (".", ["C[1].x"]),
+        ("[A-Z]*", []),
+    ],
+)
+def test_client_filter(search, found):
+    ids = ["ACME AG", "Old Acme", "B1", "B12", "C[1].x"]
+    pattern = dashboard.client_filter(search)
+    assert [i for i in ids if pattern.match(i)] == found
+
+
+def test_empty_search():
+    assert dashboard.client_filter("  ") is None
 
 
 @pytest.mark.parametrize("importance_sampling", [False, True])
@@ -126,7 +175,7 @@ def test_pause_and_resume():
     with pytest.raises(ValueError, match="no simulation"):
         session.resume(1_000)
     session.start(Settings(trials=20_000_000))
-    while not session.history:
+    while len(session.history) < 3:
         pass
     session.pause()
     assert session.status == "paused"
