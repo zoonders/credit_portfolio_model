@@ -120,6 +120,11 @@ impl Borrower {
         self.losses.get(*index).expect("Value not in range")
     }
 
+    /// Current valuation of all exposures
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+
     /// Current rating class (index)
     pub fn rating(&self) -> usize {
         self.rating

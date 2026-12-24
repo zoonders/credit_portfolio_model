@@ -32,6 +32,7 @@ The following features are implemented:
 * Multi-threading
 * Value at risk and expected shortfall at any confidence level
 * Expected shortfall contributions per borrower (Euler allocation)
+* Incremental value at risk per borrower
 * Importance sampling of the systematic factors for more accurate tail measures
 * Python bindings, see [python/README.md](python/README.md)
 
@@ -56,9 +57,9 @@ credit_portfolio_model --input /path/to/read/input/csv/files/from --output /path
 Options for the tail of the loss distribution:
 
 * `--levels 0.9,0.99,0.999` - confidence levels of value at risk and expected shortfall (default as shown)
-* `--contribution-level Q` - write the expected shortfall contributions of all borrowers at level `Q` to
-  `risk_contributions.csv`. This simulates the trials a second time with the same random numbers, so it roughly
-  doubles the run time
+* `--contribution-level Q` - write the expected shortfall contributions and the incremental value at risk of all borrowers
+  at level `Q` to `risk_contributions.csv`. This simulates the trials two more times with the same random numbers, so it
+  roughly triples the run time
 * `--importance-sampling` - shift the systematic factors towards the tail, see below. `--is-level` (default: the
   contribution level or the highest of `--levels`), `--is-pilot-trials` (default 100,000), `--is-iterations`
   (default 4) and `--is-defensive` (default 0.1) control the calibration
@@ -66,7 +67,7 @@ Options for the tail of the loss distribution:
 Terminal output:
 
 * While running, progress bars on stderr show the trials done, throughput, elapsed time and ETA of every phase
-  (importance sampling calibration, simulation, contributions). They are drawn only if stderr is a terminal; `-q` /
+  (importance sampling calibration, simulation, contributions, incremental VaR). They are drawn only if stderr is a terminal; `-q` /
   `--quiet` turns them and the status messages off. The counter is updated once per batch of trials, so it does not
   slow down the simulation measurably.
 * At the end a result overview is printed on stdout: run statistics (trials/s, times, effective sample size with
@@ -81,8 +82,8 @@ Output files:
 * `risk_measures.csv` - `measure,level,value` rows: analytical `expected_loss`, simulated `mean` and `std_dev`,
   `median`, `value_at_risk` and `expected_shortfall` per level; with importance sampling also `total_weight` (close to
   1) and `effective_sample_size`
-* `risk_contributions.csv` - `borrower_id`, simulated `expected_loss`, `es_contribution` and `es_share` per borrower
-  (with `--contribution-level`)
+* `risk_contributions.csv` - `borrower_id`, simulated `expected_loss`, `es_contribution`, `es_share` and
+  `incremental_var` per borrower (with `--contribution-level`)
 
 ### Risk measures
 
@@ -96,6 +97,9 @@ estimated as `P(L > x) = 1/N sum_t w_t 1{L_t > x}`. Then
   it up to the probability `1 - q`
 * The contribution of borrower `b` is `ES_b = E[L_b c_t] / (1 - q)` with the tail indicator `c_t` above (1 beyond
   `VaR_q`, the fraction at `VaR_q`). The contributions add up to `ES_q`
+* The incremental value at risk of borrower `b` is `VaR_q(L) - VaR_q(L - L_b)`: the value at risk of the portfolio minus
+  the one of the portfolio without the borrower, both from the same trials. The values do not add up to `VaR_q`, and
+  can be negative, e.g. if a borrower gains value in the trials around `VaR_q`
 
 ### Importance sampling
 
@@ -179,7 +183,8 @@ uv sync
 uv run python -c "import credit_portfolio_model as cpm; print(cpm.Portfolio.from_csv('../data/sample').simulate(100_000).expected_shortfall(0.99))"
 ```
 
-See [python/README.md](python/README.md) for the API.
+See [python/README.md](python/README.md) for the API. `uv run cpm-dashboard ../data/sample` shows the loss distribution
+and the top clients live in the browser while the simulation is running.
 
 ## Performance
 The simulation processes trials in batches. Per batch, the systematic factors of all trials are computed first, then

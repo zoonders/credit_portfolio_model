@@ -57,8 +57,9 @@ struct Args {
     #[arg(long, value_delimiter = ',', default_values_t = vec![0.9, 0.99, 0.999])]
     levels: Vec<f64>,
 
-    /// Confidence level of the expected shortfall contributions per borrower. Writes
-    /// `risk_contributions.csv`; costs a second simulation with the same random numbers
+    /// Confidence level of the expected shortfall contributions and the incremental value at risk
+    /// per borrower. Writes `risk_contributions.csv`; costs two more simulations with the same
+    /// random numbers
     #[arg(long)]
     contribution_level: Option<f64>,
 
@@ -175,7 +176,11 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let c = pf.es_contributions(&cfg.clone().with_progress(bar.progress()), &sim, q);
             bar.finish();
             status(format!("ES contributions ({:.1}%) done after {:.3} s", 100.0 * q, start.elapsed().as_secs_f64()));
-            Some(c)
+            let bar = ProgressBar::start("Incremental VaR", args.num_trials as u64, show_bars);
+            let incremental = pf.incremental_var(&cfg.clone().with_progress(bar.progress()), &sim, q);
+            bar.finish();
+            status(format!("Incremental VaR ({:.1}%) done after {:.3} s", 100.0 * q, start.elapsed().as_secs_f64()));
+            Some((c, incremental))
         }
         None => None,
     };
@@ -210,7 +215,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         dist: &dist,
         expected_loss: pf.expected_loss(),
         levels: args.levels.clone(),
-        contributions: contributions.as_ref().map(|c| ContributionSummary {
+        contributions: contributions.as_ref().map(|(c, _)| ContributionSummary {
             level: c.tail.level,
             expected_shortfall: c.expected_shortfall,
             borrowers: ids
@@ -234,11 +239,11 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     }
     writer.flush()?;
 
-    if let Some(c) = &contributions {
+    if let Some((c, incremental)) = &contributions {
         let mut writer = Writer::from_path(outpath.join("risk_contributions.csv"))?;
-        writer.write_record(["borrower_id", "expected_loss", "es_contribution", "es_share"])?;
-        for ((id, el), es) in ids.iter().zip(sim.expected_loss.iter()).zip(c.borrower.iter()) {
-            writer.write_record([id.clone(), el.to_string(), es.to_string(), (es / c.expected_shortfall).to_string()])?;
+        writer.write_record(["borrower_id", "expected_loss", "es_contribution", "es_share", "incremental_var"])?;
+        for (((id, el), es), iv) in ids.iter().zip(sim.expected_loss.iter()).zip(c.borrower.iter()).zip(incremental) {
+            writer.write_record([id.clone(), el.to_string(), es.to_string(), (es / c.expected_shortfall).to_string(), iv.to_string()])?;
         }
         writer.flush()?;
     }

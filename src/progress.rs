@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Shared counter of finished trials. Cloning gives another handle to the same counter.
+/// Shared counter of finished trials, which can also cancel the run. Cloning gives another handle
+/// to the same counter.
 #[derive(Clone, Debug, Default)]
-pub struct Progress(Arc<AtomicU64>);
+pub struct Progress(Arc<(AtomicU64, AtomicBool)>);
 
 impl Progress {
     pub fn new() -> Self {
@@ -23,12 +24,22 @@ impl Progress {
     /// Count `n` more finished trials
     #[inline]
     pub fn add(&self, n: usize) {
-        self.0.fetch_add(n as u64, Ordering::Relaxed);
+        self.0.0.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// Trials finished so far
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.0.load(Ordering::Relaxed)
+    }
+
+    /// End the run early, within about one batch of trials. Its result is meaningless then.
+    pub fn cancel(&self) {
+        self.0.1.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the run was cancelled
+    pub fn is_cancelled(&self) -> bool {
+        self.0.1.load(Ordering::Relaxed)
     }
 }
 

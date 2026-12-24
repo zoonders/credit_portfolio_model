@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Credit portfolio dashboard</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,.10);
+  --series: #257de0; --button: #2370cd; --track: #cce3fd; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,.10);
+    --series: #338ced; --button: #2370cd; --track: #0e3d7e; --critical: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 24px 20px 48px; display: grid; gap: 16px; }
+main > * { min-width: 0; }
+h1 { font-size: 20px; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 15px; margin: 0; }
+p { margin: 0; }
+.muted { color: var(--ink-2); }
+.row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+.spread { justify-content: space-between; align-items: center; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; min-width: 0; }
+.card > .row { margin-bottom: 8px; }
+button, input, select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 6px 10px; min-height: 36px; }
+button { cursor: pointer; }
+button.primary { background: var(--button); border-color: var(--button); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
+label { display: grid; gap: 4px; color: var(--ink-2); font-size: 13px; }
+label > input, label > select { color: var(--ink); font-size: 14px; }
+label.check { display: flex; gap: 8px; align-items: center; min-height: 36px; }
+label.check input { min-height: 0; width: 16px; height: 16px; accent-color: var(--series); }
+input[type=number] { width: 130px; }
+input[type=range] { flex: 1; min-width: 160px; padding: 0; border: 0; background: none; accent-color: var(--series); }
+.error { color: var(--ink); border-left: 3px solid var(--critical); }
+progress { appearance: none; display: block; width: 100%; height: 6px; border: 0; border-radius: 3px; overflow: hidden; background: var(--track); }
+progress::-webkit-progress-bar { background: var(--track); }
+progress::-webkit-progress-value { background: var(--series); }
+progress::-moz-progress-bar { background: var(--series); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; }
+.tile .value { font-size: 28px; font-weight: 600; line-height: 1.25; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 960px) { .three { grid-template-columns: minmax(0, 1fr); } }
+svg { display: block; width: 100%; overflow: visible; }
+svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.grid { stroke: var(--grid); } .axis { stroke: var(--axis); }
+.bar { fill: var(--series); } .bar.hover { opacity: .75; }
+.line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.band { fill: var(--series); opacity: .13; }
+.dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+.ref { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.cross { stroke: var(--axis); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th { font-weight: 400; color: var(--ink-2); font-size: 13px; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+.clients td:nth-child(2) { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.clients th:nth-child(2), .clients td:nth-child(2) { text-align: left; }
+.clients .plot { width: 30%; min-width: 60px; padding-right: 0; }
+.clients .plot div { height: 14px; background: var(--series); border-radius: 0 4px 4px 0; }
+.scroll { overflow: auto; max-height: 320px; }
+.clients-scroll { overflow: auto; max-height: 540px; }
+.clients thead th { position: sticky; top: 0; background: var(--surface); }
+#search { width: 100%; }
+#found { margin: 8px 0; }
+summary { cursor: pointer; color: var(--ink-2); margin-top: 8px; }
+#tip { position: fixed; pointer-events: none; z-index: 1; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+#tip div { color: var(--ink-2); } #tip b { color: var(--ink); }
+#empty { text-align: center; padding: 56px 16px; }
+#empty .row { justify-content: center; margin-top: 16px; }
+body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
+</style>
+</head>
+<body>
+<main>
+  <header class="row spread">
+    <div><h1 id="name">Credit portfolio dashboard</h1><p class="muted" id="size"></p></div>
+    <div class="row">
+      <button id="pick">Load csv files</button>
+      <button id="demo">Load demo portfolio</button>
+      <input type="file" id="files" multiple accept=".csv" hidden>
+    </div>
+  </header>
+
+  <p class="card error" id="error" role="alert" hidden></p>
+
+  <section class="card" id="empty" hidden>
+    <h2>No portfolio loaded</h2>
+    <p class="muted">Choose the six csv files of a portfolio, or drop them or their folder here:<br>
+      correlation_matrix, borrower, risk_factors, transition_probabilities, exposures and valuations.</p>
+  </section>
+
+  <form class="row" id="controls" hidden>
+    <label>Trials <input type="number" id="trials" min="1000" max="20000000" step="1000" required></label>
+    <label>Confidence level <select id="level"></select></label>
+    <label>Seed <input type="number" id="seed" min="0" step="1" required></label>
+    <label class="check" title="Simulates more trials with large losses and corrects for it with weights">
+      <input type="checkbox" id="is"> Importance sampling</label>
+    <button class="primary" id="main" type="submit"></button>
+    <button id="restart" type="button">Start again</button>
+  </form>
+
+  <section class="card" id="progress" hidden>
+    <div class="row spread"><span id="status" role="status"></span><span class="muted" id="shown"></span></div>
+    <progress id="bar" max="1"></progress>
+    <div class="row" style="align-items:center;margin:12px 0 0">
+      <label for="slider">Go back to fewer trials</label>
+      <input type="range" id="slider" min="0" step="1">
+      <button id="latest">Show latest</button>
+    </div>
+  </section>
+
+  <div id="results" hidden>
+    <div style="display:grid;gap:16px">
+      <section class="tiles" id="tiles"></section>
+      <div class="stack">
+        <section class="card">
+          <div class="row spread">
+            <h2>Loss distribution</h2>
+            <label class="check"><input type="checkbox" id="log" checked> Logarithmic</label>
+          </div>
+          <p class="muted">Share of the trials per loss interval. Negative losses are gains.</p>
+          <div id="histogram"></div>
+          <p class="muted" id="beyond"></p>
+          <details><summary>Show as table</summary><div class="scroll"><table id="histogram-table"></table></div></details>
+        </section>
+        <section class="card">
+          <div class="row spread">
+            <h2>Top clients</h2>
+            <label class="check">Rank by <select id="rank">
+              <option value="contribution">Risk contribution</option>
+              <option value="incremental">Incremental VaR</option>
+              <option value="expected_loss">Expected loss</option>
+              <option value="value">Current value</option>
+            </select></label>
+          </div>
+          <input type="search" id="search" maxlength="100" autocomplete="off" spellcheck="false" aria-label="Search all clients" placeholder="Search all clients, e.g. B00*7 or B?1">
+          <p class="muted" id="found" role="status"></p>
+          <div class="clients-scroll"><table class="clients" id="clients"></table></div>
+          <p class="muted" id="clients-note" style="margin-top:8px"></p>
+        </section>
+      </div>
+      <section class="card">
+        <h2>Results by number of trials</h2>
+        <p class="muted">The shaded area is the 95% confidence interval. It narrows as more trials are simulated.</p>
+        <div class="three" id="convergence" style="margin-top:12px"></div>
+        <details><summary>Show as table</summary><div class="scroll"><table id="history-table"></table></div></details>
+      </section>
+    </div>
+  </div>
+</main>
+<div id="tip" hidden></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const FILES = ["correlation_matrix.csv", "borrower.csv", "risk_factors.csv", "transition_probabilities.csv", "exposures.csv", "valuations.csv"];
+const BUSY = ["running", "calibrating", "incremental", "refining"];
+const Z95 = 1.959964;
+let state = null;      // last answer of the server
+let selected = null;   // number of trials chosen with the slider, null: latest
+let formFor = "";      // settings the form was filled with
+let requests = 0;
+let answered = "";     // text of the last answer
+
+// Numbers
+
+const full = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+const compactFormat = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 4 });
+const compact = x => Math.abs(x) < 1e4 ? new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4 }).format(x) : compactFormat.format(x);
+const amountFormat = new Intl.NumberFormat("en-US", { notation: "compact", minimumSignificantDigits: 4, maximumSignificantDigits: 4 });
+const amount = x => Math.abs(x) < 1e4 ? compact(x) : amountFormat.format(x);
+const percent = (x, digits = 3) => new Intl.NumberFormat("en-US", { style: "percent", maximumSignificantDigits: digits }).format(x);
+const shareFormat = new Intl.NumberFormat("en-US", { style: "percent", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const levelName = q => percent(q, 6);
+
+// Elements. All texts are set as text, never as html: names come from the input files
+
+function el(tag, attrs = {}, ...children) {
+  const svg = ["svg", "g", "rect", "line", "path", "circle", "text"].includes(tag);
+  const e = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  e.append(...children);
+  return e;
+}
+
+function table(target, head, rows) {
+  target.replaceChildren(
+    el("thead", {}, el("tr", {}, ...head.map(h => el("th", { scope: "col" }, h)))),
+    el("tbody", {}, ...rows.map(r => el("tr", {}, ...r.map(c => el("td", {}, c))))));
+}
+
+function showTip(event, title, rows) {
+  const tip = $("tip");
+  tip.replaceChildren(el("div", {}, title), ...rows.map(([v, k]) => el("div", {}, el("b", {}, v), " " + k)));
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(event.clientX + 14, innerWidth - box.width - 8)) + "px";
+  tip.style.top = Math.max(8, event.clientY - box.height - 12) + "px";
+}
+function hideTip() { $("tip").hidden = true; }
+
+function ticks(lo, hi, count) {
+  const raw = (hi - lo) / count, power = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map(m => m * power).find(s => s >= raw);
+  const out = [];
+  for (let i = Math.ceil(lo / step - 1e-9); i * step <= hi + step * 1e-9; i++) out.push(i * step + 0); // no negative zero
+  return out;
+}
+
+// Charts. They are drawn again with every update, `pointers` keeps the hover state meanwhile
+
+const pointers = {};
+function hover(svg, key, show, leave) {
+  svg.addEventListener("pointermove", e => { pointers[key] = e; show(e); });
+  svg.addEventListener("pointerleave", () => { delete pointers[key]; leave(); hideTip(); });
+  if (pointers[key]) show(pointers[key]);
+}
+
+function drawHistogram(view, stats) {
+  const box = $("histogram"), { edges, mass, beyond, max } = view.histogram;
+  const W = Math.max(280, box.clientWidth), H = W > 480 ? 380 : 330, log = $("log").checked, m = { l: log ? 76 : 52, r: 12, t: 62, b: 42 };
+  const x0 = edges[0], x1 = edges[edges.length - 1];
+  const x = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+  const top = Math.max(...mass) || 1;
+  // The smallest visible share is one trial, or a millionth of the highest bar with weights
+  const floor = 10 ** Math.floor(Math.log10(Math.max(Math.min(...mass.filter(p => p > 0), top), top * 1e-6)));
+  const ceil = log ? 10 ** Math.ceil(Math.log10(top)) : top * 1.05;
+  const share = p => log ? (p > 0 ? Math.max(0, Math.log10(p / floor) / (Math.log10(ceil / floor) || 1)) : 0) : p / ceil;
+  const y = p => H - m.b - share(p) * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": `Loss distribution of ${full.format(view.trials)} trials` });
+
+  let yTicks = ticks(0, ceil, 5);
+  if (log) {
+    const lo = Math.round(Math.log10(floor)), hi = Math.round(Math.log10(ceil)), step = Math.ceil((hi - lo) / 6) || 1;
+    yTicks = [];
+    for (let k = lo; k <= hi; k += step) yTicks.push(10 ** k);
+  }
+  for (const t of yTicks) {
+    svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }),
+      el("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, percent(t)));
+  }
+  const bars = mass.map((p, i) => {
+    const left = x(edges[i]) + 1, w = Math.max(1, x(edges[i + 1]) - x(edges[i]) - 2), h = H - m.b - y(p), r = Math.min(4, w / 2, h);
+    const bar = el("path", { class: "bar", d: h > 0 ? `M${left},${H - m.b}v${r - h}q0,${-r} ${r},${-r}h${w - 2 * r}q${r},0 ${r},${r}v${h - r}z` : "" });
+    svg.append(bar);
+    return bar;
+  });
+  svg.append(el("line", { class: "axis", x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b }));
+  for (const t of ticks(x0, x1, Math.max(3, Math.floor(W / 95)))) svg.append(el("text", { x: x(t), y: H - m.b + 18, "text-anchor": "middle" }, compact(t)));
+  svg.append(el("text", { x: (m.l + W - m.r) / 2, y: H - 4, "text-anchor": "middle" }, "Loss"));
+
+  const q = levelName(state.settings.level);
+  [[`Expected shortfall ${q}`, stats.es], [`VaR ${q}`, stats.var], ["Expected loss", stats.mean]].forEach(([name, v], i) => {
+    if (v < x0 || v > x1) return;
+    const ly = 14 + 18 * i, right = x(v) > W * 0.55;
+    svg.append(el("line", { class: "ref", x1: x(v), x2: x(v), y1: ly - 10, y2: H - m.b }),
+      el("text", { x: x(v) + (right ? -6 : 6), y: ly, "text-anchor": right ? "end" : "start" }, `${name} ${amount(v)}`));
+  });
+
+  box.replaceChildren(svg);
+  hover(svg, "histogram", e => {
+    const px = (e.clientX - svg.getBoundingClientRect().left) * W / svg.getBoundingClientRect().width;
+    const i = Math.floor((px - m.l) / (W - m.l - m.r) * mass.length);
+    bars.forEach((b, k) => b.classList.toggle("hover", k === i));
+    if (i < 0 || i >= mass.length) return hideTip();
+    const above = beyond + mass.slice(i).reduce((a, b) => a + b, 0);
+    showTip(e, `Loss ${compact(edges[i])} to ${compact(edges[i + 1])}`, [[percent(mass[i]), "of the trials"], [percent(above), "in this interval or higher"]]);
+  }, () => bars.forEach(b => b.classList.remove("hover")));
+  $("beyond").textContent = beyond > 0 ? `${percent(beyond)} of the trials are to the right of the chart, up to a loss of ${amount(max)}.` : "";
+  if ($("histogram-table").closest("details").open) {
+    table($("histogram-table"), ["Loss from", "to", "Share"], mass.map((p, i) => [full.format(edges[i]), full.format(edges[i + 1]), percent(p)]));
+  }
+}
+
+const MEASURES = [
+  { key: "mean", name: () => "Expected loss", low: s => s.mean - Z95 * s.mean_error, high: s => s.mean + Z95 * s.mean_error },
+  { key: "var", name: q => `Value at risk ${q}`, low: s => s.var_interval[0], high: s => s.var_interval[1] },
+  { key: "es", name: q => `Expected shortfall ${q}`, low: s => s.es - Z95 * s.es_error, high: s => s.es + Z95 * s.es_error },
+];
+const interval = (measure, s) => {
+  const lo = measure.low(s), hi = measure.high(s);
+  return lo === null || hi === null ? "too few trials for an interval" : `${amount(lo)} to ${amount(hi)}`;
+};
+
+function drawConvergence(measure, box, history, stats) {
+  const W = Math.max(260, box.clientWidth), H = 220, m = { l: 56, r: 14, t: 24, b: 40 };
+  const exact = measure.key === "mean" ? state.portfolio.expected_loss : null;
+  const values = history.flatMap(s => [s[measure.key], measure.low(s), measure.high(s)]).concat(exact).filter(v => v !== null);
+  let lo = Math.min(...values), hi = Math.max(...values);
+  const pad = (hi - lo) * 0.05 || Math.abs(hi) * 0.05 || 1;
+  lo -= pad; hi += pad;
+  const n0 = Math.log10(history[0].trials), n1 = Math.max(Math.log10(state.settings.trials), n0 + 0.1);
+  const x = n => m.l + (Math.log10(n) - n0) / (n1 - n0) * (W - m.l - m.r);
+  const y = v => H - m.b - (v - lo) / (hi - lo) * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": `${measure.name(levelName(state.settings.level))} by number of trials` });
+  for (const t of ticks(lo, hi, 4)) {
+    svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }),
+      el("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, compact(t)));
+  }
+  svg.append(el("line", { class: "axis", x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b }));
+  for (let k = Math.ceil(n0 - 1e-9); k <= n1 + 1e-9; k++) svg.append(el("text", { x: x(10 ** k), y: H - m.b + 18, "text-anchor": "middle" }, compactFormat.format(10 ** k)));
+  svg.append(el("text", { x: (m.l + W - m.r) / 2, y: H - 4, "text-anchor": "middle" }, "Trials (logarithmic)"));
+  const known = history.filter(s => measure.low(s) !== null && measure.high(s) !== null);
+  if (known.length > 1) {
+    const path = [...known.map(s => [x(s.trials), y(measure.high(s))]), ...known.toReversed().map(s => [x(s.trials), y(measure.low(s))])];
+    svg.append(el("path", { class: "band", d: "M" + path.map(p => p.join()).join("L") + "Z" }));
+  }
+  if (exact !== null) {
+    svg.append(el("line", { class: "ref", x1: m.l, x2: W - m.r, y1: y(exact), y2: y(exact) }),
+      el("text", { x: W - m.r, y: 12, "text-anchor": "end" }, `Dashed: exact ${amount(exact)}`));
+  }
+  svg.append(el("path", { class: "line", d: "M" + history.map(s => [x(s.trials), y(s[measure.key])].join()).join("L") }),
+    el("circle", { class: "dot", cx: x(stats.trials), cy: y(stats[measure.key]), r: 5 }));
+  const cross = el("line", { class: "cross", y1: m.t, y2: H - m.b, visibility: "hidden" });
+  svg.append(cross);
+  box.replaceChildren(svg);
+  hover(svg, measure.key, e => {
+    const box = svg.getBoundingClientRect(), px = (e.clientX - box.left) * W / box.width;
+    const s = history.reduce((a, b) => Math.abs(x(b.trials) - px) < Math.abs(x(a.trials) - px) ? b : a);
+    cross.setAttribute("x1", x(s.trials)); cross.setAttribute("x2", x(s.trials)); cross.setAttribute("visibility", "visible");
+    const rows = [[amount(s[measure.key]), "estimate"], [interval(measure, s), "95% interval"]];
+    if (exact !== null) rows.push([amount(exact), "exact"]);
+    showTip(e, `${full.format(s.trials)} trials`, rows);
+  }, () => cross.setAttribute("visibility", "hidden"));
+}
+
+// Page
+
+function drawTiles(stats) {
+  const q = levelName(state.settings.level);
+  const tile = (name, value, note) => el("div", { class: "card tile" }, el("p", { class: "muted" }, name), el("p", { class: "value" }, value), el("p", { class: "muted" }, note));
+  const [mean, valueAtRisk, es] = MEASURES;
+  $("tiles").replaceChildren(
+    tile(`Expected shortfall ${q}`, amount(stats.es), `95% interval: ${interval(es, stats)}`),
+    tile(`Value at risk ${q}`, amount(stats.var), `95% interval: ${interval(valueAtRisk, stats)}`),
+    tile("Expected loss", amount(stats.mean), `95% interval: ${interval(mean, stats)}`),
+    tile("Standard deviation", amount(stats.std_dev), "of the portfolio loss"));
+}
+
+function drawClients(view, stats) {
+  const rank = $("rank").value, columns = [["contribution", "Risk contribution"], ["incremental", "Incremental VaR"], ["expected_loss", "Expected loss"], ["value", "Current value"]];
+  const top = Math.max(...view.clients.map(c => c[rank]), 0) || 1;
+  const head = ["#", "Client", "", ...columns.map(c => c[1]), "Share of risk"];
+  table($("clients"), head, view.clients.map(c => {
+    const bar = el("div");
+    bar.style.width = 100 * Math.max(0, c[rank]) / top + "%";
+    return [full.format(c.position), c.id, bar, ...columns.map(([k]) => c[k] === null ? "" : amount(c[k])), stats.es > 0 ? shareFormat.format(c.contribution / stats.es) : ""];
+  }));
+  for (const tr of $("clients").rows) tr.cells[2].className = "plot";
+  for (const tr of $("clients").tBodies[0].rows) tr.cells[1].title = tr.cells[1].textContent;
+  $("clients-note").textContent = `Risk contribution: average loss of the client in the worst ${percent(1 - state.settings.level)} of the trials. All clients add up to the expected shortfall.`
+    + (view.final ? "" : " These are preliminary estimates.")
+    + " Incremental VaR: value at risk of the portfolio minus the one without the client"
+    + (view.incremental_trials && view.incremental_trials !== view.trials ? `, here after ${full.format(view.incremental_trials)} trials.` : ".");
+  const total = state.portfolio.borrowers, searching = $("search").value.trim() !== "";
+  $("found").textContent = !searching ? `The first ${full.format(view.clients.length)} of ${full.format(total)} clients`
+    : !view.found ? "No client matches. * stands for any characters, ? for a single one."
+    : `${full.format(view.found)} of ${full.format(total)} clients match`
+      + (stats.es > 0 ? `, together ${shareFormat.format(view.found_contribution / stats.es)} of the risk` : "")
+      + (view.found > view.clients.length ? `. The first ${full.format(view.clients.length)} are listed` : "");
+}
+
+function draw() {
+  const { portfolio, settings, status, history, view } = state, busy = BUSY.includes(status);
+  $("empty").hidden = !!portfolio;
+  $("controls").hidden = !portfolio;
+  if (state.error) showError(`The simulation failed: ${state.error}`);
+  $("name").textContent = portfolio ? portfolio.name : "Credit portfolio dashboard";
+  $("size").textContent = portfolio ? `${full.format(portfolio.borrowers)} clients, ${full.format(portfolio.risk_groups)} risk groups, ${full.format(portfolio.risk_factors)} risk factors, current value ${amount(portfolio.value)}` : "";
+  if (formFor !== JSON.stringify(settings)) fillForm(settings);
+  updateButtons();
+
+  const last = history[history.length - 1];
+  $("progress").hidden = !last && !busy;
+  $("results").hidden = !view;
+  const done = last ? last.trials : 0;
+  $("bar").value = ["refining", "incremental"].includes(status) ? state.refined : done / settings.trials;
+  $("status").textContent = {
+    calibrating: "Preparing importance sampling",
+    running: `Simulating: ${full.format(done)} of ${full.format(settings.trials)} trials` + (last ? `, ${compact(done / last.seconds)} per second` : ""),
+    incremental: `${full.format(done)} trials simulated. Computing the incremental VaR of every client`,
+    refining: `${full.format(done)} trials simulated. Computing the final risk contributions`,
+    paused: `Paused after ${full.format(done)} of ${full.format(settings.trials)} trials`,
+    done: `Finished: ${full.format(done)} trials`,
+  }[status] || "";
+  if (!view) return;
+
+  const index = history.findIndex(s => s.trials === view.trials), stats = history[index];
+  $("slider").max = history.length - 1;
+  if (selected === null || document.activeElement !== $("slider")) $("slider").value = selected === null ? history.length - 1 : index;
+  $("slider").setAttribute("aria-valuetext", `${full.format(view.trials)} trials`);
+  $("latest").disabled = selected === null;
+  $("shown").textContent = `Results below: ${full.format(view.trials)} trials`;
+  drawTiles(stats);
+  drawHistogram(view, stats);
+  drawClients(view, stats);
+  const boxes = $("convergence");
+  if (!boxes.children.length) MEASURES.forEach(() => boxes.append(el("div", { style: "min-width:0" }, el("p"), el("div"))));
+  MEASURES.forEach((measure, i) => {
+    boxes.children[i].firstChild.textContent = measure.name(levelName(settings.level));
+    drawConvergence(measure, boxes.children[i].lastChild, history, stats);
+  });
+  if ($("history-table").closest("details").open) {
+    table($("history-table"), ["Trials", ...MEASURES.flatMap(k => [k.name(levelName(settings.level)), "95% interval"]), "Standard deviation"],
+      history.map(s => [full.format(s.trials), ...MEASURES.flatMap(k => [amount(s[k.key]), interval(k, s)]), amount(s.std_dev)]));
+  }
+}
+
+// Form
+
+function fillForm(s) {
+  formFor = JSON.stringify(s);
+  $("trials").value = s.trials; $("seed").value = s.seed; $("is").checked = s.importance_sampling;
+  const levels = [...new Set([0.95, 0.99, 0.995, 0.999, 0.9997, s.level])].sort();
+  $("level").replaceChildren(...levels.map(q => el("option", { value: q }, levelName(q))));
+  $("level").value = s.level;
+}
+const form = () => ({ trials: Number($("trials").value), level: Number($("level").value), seed: Number($("seed").value), importance_sampling: $("is").checked });
+
+function mainAction() {
+  if (BUSY.includes(state.status)) return "pause";
+  const f = form(), s = state.settings, last = state.history[state.history.length - 1];
+  const same = f.level === s.level && f.seed === s.seed && f.importance_sampling === s.importance_sampling;
+  const more = state.status === "paused" ? f.trials >= (last ? last.trials : 0) : state.status === "done" && f.trials > last.trials;
+  return same && more ? "resume" : "start";
+}
+function updateButtons() {
+  const action = mainAction();
+  $("main").textContent = { pause: "Pause", resume: state.status === "done" ? "Add trials" : "Continue", start: "Start" }[action];
+  $("restart").hidden = action !== "resume";
+}
+
+// Server
+
+function showError(message) { $("error").textContent = message; $("error").hidden = !message; }
+
+async function send(command, data) {
+  try {
+    const answer = await fetch(`/api/${command}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+    if (!answer.ok) throw new Error((await answer.json()).error);
+    showError("");
+    return true;
+  } catch (e) {
+    showError(e.message);
+    return false;
+  } finally {
+    await refresh();
+  }
+}
+
+async function refresh() {
+  const id = ++requests, query = new URLSearchParams({ rank: $("rank").value });
+  if (selected !== null) query.set("trials", selected);
+  if ($("search").value.trim()) query.set("search", $("search").value);
+  let answer;
+  try {
+    answer = await (await fetch(`/api/state?${query}`)).text();
+  } catch {
+    if (id === requests) {
+      $("status").textContent = "No connection to the dashboard server. Is it still running?";
+      $("status").dataset.lost = "true";
+    }
+    return;
+  }
+  if (id !== requests) return; // a newer request is on its way
+  if (answer === answered && !$("status").dataset.lost) return; // keeps e.g. a text selection
+  delete $("status").dataset.lost;
+  answered = answer;
+  state = JSON.parse(answer);
+  draw();
+}
+
+async function poll() {
+  await refresh();
+  setTimeout(poll, state && BUSY.includes(state.status) ? 250 : 2000);
+}
+
+async function start() { selected = null; await send("start", form()); }
+
+async function load(data) {
+  $("size").textContent = "Loading";
+  selected = null;
+  if (await send("load", data)) await start();
+}
+
+async function loadFiles(files) {
+  const found = {};
+  for (const f of files) if (FILES.includes(f.name)) found[f.name] = f;
+  const missing = FILES.filter(f => !found[f]);
+  if (missing.length) return showError(`Missing files: ${missing.join(", ")}. Select all six csv files together.`);
+  const texts = await Promise.all(FILES.map(f => found[f].text()));
+  await load({ name: files.folder || "Portfolio from csv files", files: Object.fromEntries(FILES.map((f, i) => [f, texts[i]])) });
+}
+
+/** Files of a drop, including those directly in a dropped folder */
+async function dropped(transfer) {
+  const out = [], entries = [...transfer.items].map(i => i.webkitGetAsEntry()).filter(Boolean);
+  const file = entry => new Promise((ok, fail) => entry.file(ok, fail));
+  for (const entry of entries) {
+    if (entry.isFile) out.push(await file(entry));
+    if (entry.isDirectory) {
+      out.folder = entry.name;
+      const reader = entry.createReader();
+      for (;;) {
+        const part = await new Promise((ok, fail) => reader.readEntries(ok, fail));
+        if (!part.length) break;
+        for (const e of part) if (e.isFile) out.push(await file(e));
+      }
+    }
+  }
+  return out;
+}
+
+$("pick").onclick = () => $("files").click();
+$("files").onchange = async () => { await loadFiles([...$("files").files]); $("files").value = ""; };
+$("demo").onclick = () => load({ demo: true });
+addEventListener("dragover", e => { e.preventDefault(); document.body.classList.add("drag"); });
+addEventListener("dragleave", e => { if (!e.relatedTarget) document.body.classList.remove("drag"); });
+addEventListener("drop", async e => {
+  e.preventDefault();
+  document.body.classList.remove("drag");
+  try { await loadFiles(await dropped(e.dataTransfer)); } catch (error) { showError(`The files could not be read: ${error.message}`); }
+});
+$("controls").onsubmit = e => {
+  e.preventDefault();
+  const action = mainAction();
+  if (action === "start") start();
+  else { if (action === "resume") selected = null; send(action, action === "resume" ? { trials: form().trials } : {}); }
+};
+$("restart").onclick = start;
+$("controls").oninput = updateButtons;
+$("slider").oninput = () => {
+  const i = Number($("slider").value);
+  selected = i >= state.history.length - 1 ? null : state.history[i].trials;
+  refresh();
+};
+$("latest").onclick = () => { selected = null; refresh(); };
+$("rank").onchange = refresh;
+$("search").oninput = refresh;
+$("log").onchange = draw;
+document.querySelectorAll("details").forEach(d => d.ontoggle = draw);
+addEventListener("resize", () => { if (state) draw(); });
+poll();
+</script>
+</body>
+</html>

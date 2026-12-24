@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use credit_portfolio_model::borrower::Borrower;
 use credit_portfolio_model::exposure::Exposure;
@@ -20,7 +22,7 @@ use credit_portfolio_model::input;
 use ndarray::Array2;
 use numpy::ndarray::aview1;
 use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArrayLike1, PyArrayLike2, PyArrayLikeDyn, PyArrayMethods};
-use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
+use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::PyClass;
 use pyo3::prelude::*;
 
@@ -311,6 +313,11 @@ impl Portfolio {
         self.borrowers().map(|b| b.expected_loss()).collect::<Vec<_>>().into_pyarray(py)
     }
 
+    #[getter]
+    fn borrower_value<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.borrowers().map(|b| b.value()).collect::<Vec<_>>().into_pyarray(py)
+    }
+
     #[pyo3(signature = (num_trials, *, chunk_size = 10_000, seed = 0, shift = None, progress = false))]
     fn simulate(&self, py: Python<'_>, num_trials: usize, chunk_size: usize, seed: u64, shift: Option<&MeanShift>, progress: bool) -> PyResult<Simulation> {
         check_trials("num_trials", num_trials, chunk_size)?;
@@ -456,6 +463,48 @@ impl Simulation {
         Ok(self.measure(py, |d| d.expected_shortfall(level)))
     }
 
+    fn extend(&self, py: Python<'_>, num_trials: usize) -> PyResult<Self> {
+        check(num_trials > 0, || "num_trials must be positive".into())?;
+        let (n, chunk_size) = (self.cfg.num_trials, self.cfg.chunk_size);
+        check(n.is_multiple_of(chunk_size), || {
+            format!("only a simulation of full chunks can be extended, {n} trials are not a multiple of chunk_size = {chunk_size}")
+        })?;
+        let total = n.checked_add(num_trials).ok_or_else(|| PyValueError::new_err("num_trials is too large"))?;
+        let cfg = SimulationConfig { num_trials, first_chunk: n / chunk_size, ..self.cfg.clone() };
+        let result = py.detach(|| {
+            let next = self.model.portfolio.run(&cfg);
+            let mut result = portfolio::Simulation {
+                losses: Vec::with_capacity(total),
+                weights: self.result.weights.as_ref().map(|_| Vec::with_capacity(total)),
+                expected_loss: self.result.expected_loss.clone(),
+            };
+            result.losses.extend_from_slice(&self.result.losses);
+            if let (Some(w), Some(old)) = (&mut result.weights, &self.result.weights) {
+                w.extend_from_slice(old);
+            }
+            result.append(next);
+            result
+        });
+        check(result.weights.iter().flatten().all(|w| w.is_finite()), || "shift is too large, the likelihood ratios overflow".into())?;
+        let cfg = SimulationConfig { num_trials: total, ..self.cfg.clone() };
+        Ok(Self { model: self.model.clone(), cfg, result, distribution: OnceLock::new() })
+    }
+
+    #[pyo3(signature = (level, *, first_trial = 0, num_trials = None))]
+    fn tail_losses<'py>(&self, py: Python<'py>, level: f64, first_trial: usize, num_trials: Option<usize>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        check_level("level", level)?;
+        let (total, chunk_size) = (self.cfg.num_trials, self.cfg.chunk_size);
+        let end = num_trials.map_or(total, |n| first_trial.saturating_add(n));
+        check(first_trial < end && end <= total, || format!("the trials {first_trial}..{end} are not a part of the {total} trials"))?;
+        check(first_trial.is_multiple_of(chunk_size) && (end == total || end.is_multiple_of(chunk_size)), || {
+            format!("the trials {first_trial}..{end} must be full chunks of {chunk_size} trials")
+        })?;
+        let tail = self.measure(py, |d| d.tail_split(level));
+        let cfg = SimulationConfig { num_trials: end - first_trial, first_chunk: first_trial / chunk_size, ..self.cfg.clone() };
+        let sums = py.detach(|| self.model.portfolio.tail_losses(&cfg, &self.result.losses[first_trial..end], &tail));
+        Ok(sums.to_vec().into_pyarray(py))
+    }
+
     #[pyo3(signature = (level, *, progress = false))]
     fn es_contributions(&self, py: Python<'_>, level: f64, progress: bool) -> PyResult<Contributions> {
         check_level("level", level)?;
@@ -465,6 +514,41 @@ impl Simulation {
             self.model.portfolio.es_contributions(&cfg, &self.result, level)
         });
         Ok(Contributions { model: self.model.clone(), result })
+    }
+
+    #[pyo3(signature = (level, *, progress = false, callback = None))]
+    fn incremental_value_at_risk<'py>(&self, py: Python<'py>, level: f64, progress: bool, callback: Option<Py<PyAny>>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        check_level("level", level)?;
+        let values = py.detach(|| {
+            let total = self.cfg.num_trials as u64;
+            let bar = ProgressBar::start("Incremental VaR", total, progress);
+            let counter = bar.progress();
+            let cfg = self.cfg.clone().with_progress(counter.clone());
+            let (send, receive) = channel();
+            std::thread::scope(|s| {
+                s.spawn(move || send.send(self.model.portfolio.incremental_var(&cfg, &self.result, level)));
+                // This thread stays responsive to Ctrl-C and the callback
+                loop {
+                    match receive.recv_timeout(Duration::from_millis(50)) {
+                        Ok(values) => return Ok(values),
+                        Err(RecvTimeoutError::Disconnected) => return Err(PyRuntimeError::new_err("the computation failed")),
+                        Err(RecvTimeoutError::Timeout) => {
+                            let called = Python::attach(|py| {
+                                py.check_signals()?;
+                                // Several passes over the trials are possible
+                                let done = (counter.get() as f64 / total as f64).min(1.0);
+                                callback.as_ref().map_or(Ok(()), |f| f.call1(py, (done,)).map(|_| ()))
+                            });
+                            if let Err(e) = called {
+                                counter.cancel();
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            })
+        })?;
+        Ok(values.to_vec().into_pyarray(py))
     }
 
     fn __repr__(&self) -> String {
