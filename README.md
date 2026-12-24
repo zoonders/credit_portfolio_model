@@ -33,6 +33,7 @@ The following features are implemented:
 * Value at risk and expected shortfall at any confidence level
 * Expected shortfall contributions per borrower (Euler allocation)
 * Importance sampling of the systematic factors for more accurate tail measures
+* Python bindings, see [python/README.md](python/README.md)
 
 Features that could be implemented, but are not at the moment
 * Random losses based on random process in case of default
@@ -167,6 +168,18 @@ The input consists of six files. The files are
 * `exposure_id` - See exposure, must match the other file
 * `rating` - Resulting rating class
 * `valuation` - Valuation of the exposure given the rating class.
+
+## Python
+The directory `python` contains a Python package with bindings of the library, managed with
+[uv](https://docs.astral.sh/uv/):
+
+```sh
+cd python
+uv sync
+uv run python -c "import credit_portfolio_model as cpm; print(cpm.Portfolio.from_csv('../data/sample').simulate(100_000).expected_shortfall(0.99))"
+```
+
+See [python/README.md](python/README.md) for the API.
 
 ## Performance
 The simulation processes trials in batches. Per batch, the systematic factors of all trials are computed first, then

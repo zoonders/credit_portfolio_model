@@ -1,1 +1,7 @@
 /target
+.venv/
+__pycache__/
+.pytest_cache/
+/python/dist/
+/python/credit_portfolio_model/*.so
+/python/credit_portfolio_model/*.pyd

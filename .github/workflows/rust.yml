@@ -24,3 +24,24 @@ jobs:
       run: cargo test --release --verbose
     - name: Build benchmarks
       run: cargo bench --no-run --verbose
+
+  python:
+
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: python
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install uv
+      run: pipx install uv
+    - name: Build the bindings
+      run: uv sync --locked
+    - name: Run tests
+      run: uv run --locked pytest
+    - name: Check the type stubs
+      run: uv run --locked --with mypy stubtest credit_portfolio_model
+    - name: Build wheel and sdist
+      run: uv build

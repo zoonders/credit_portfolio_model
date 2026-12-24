@@ -1,0 +1,518 @@
+//! Python bindings of `credit_portfolio_model`, imported as `credit_portfolio_model._core`.
+//!
+//! The library reports invalid input by panicking. The bindings check everything that comes from
+//! Python first and raise a `ValueError` instead. All long computations release the GIL.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use credit_portfolio_model::borrower::Borrower;
+use credit_portfolio_model::exposure::Exposure;
+use credit_portfolio_model::linalg::{Cholesky, UPLO};
+use credit_portfolio_model::portfolio::{self, CalibrationConfig, SimulationConfig};
+use credit_portfolio_model::progress::ProgressBar;
+use credit_portfolio_model::risk_group::RiskGroup;
+use credit_portfolio_model::risk_measures::LossDistribution;
+use credit_portfolio_model::synthetic::{self, SyntheticConfig};
+use credit_portfolio_model::input;
+use ndarray::Array2;
+use numpy::ndarray::aview1;
+use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArrayLike1, PyArrayLike2, PyArrayLikeDyn, PyArrayMethods};
+use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
+use pyo3::PyClass;
+use pyo3::prelude::*;
+
+// Written as literals in the signatures below, so that `help()` shows them
+const _: () = assert!(portfolio::MeanShift::DEFAULT_DEFENSIVE == 0.1);
+
+/// Allowed deviation of the sum of the transition probabilities from 1
+const PROBABILITY_TOLERANCE: f64 = 1e-6;
+/// Allowed difference of `cov[i, j]` and `cov[j, i]`
+const SYMMETRY_TOLERANCE: f64 = 1e-9;
+
+fn check(ok: bool, msg: impl FnOnce() -> String) -> PyResult<()> {
+    if ok { Ok(()) } else { Err(PyValueError::new_err(msg())) }
+}
+
+fn check_level(name: &str, level: f64) -> PyResult<()> {
+    check(level > 0.0 && level < 1.0, || format!("{name} must be in (0, 1), got {level}"))
+}
+
+fn check_trials(name: &str, trials: usize, chunk_size: usize) -> PyResult<()> {
+    check(trials > 0, || format!("{name} must be positive"))?;
+    check(chunk_size > 0, || "chunk_size must be positive".into())
+}
+
+fn check_correlation(cov: &Array2<f64>) -> PyResult<()> {
+    check(cov.nrows() > 0, || "correlation must not be empty".into())?;
+    check(cov.is_square(), || format!("correlation must be square, got shape ({}, {})", cov.nrows(), cov.ncols()))?;
+    check(cov.iter().all(|x| x.is_finite()), || "correlation must be finite".into())?;
+    for ((i, j), &c) in cov.indexed_iter() {
+        check((c - cov[[j, i]]).abs() <= SYMMETRY_TOLERANCE, || format!("correlation must be symmetric, differs at ({i}, {j})"))?;
+    }
+    cov.cholesky(UPLO::Lower).map_err(|e| PyValueError::new_err(format!("correlation: {e}")))?;
+    Ok(())
+}
+
+/// Checks of the borrower parameters, for borrowers from Python and from csv files
+fn check_borrower(id: &str, rating: usize, r2: f64, eps: f64, p: &[f64], weights: &[f64], cov: &Array2<f64>) -> PyResult<()> {
+    let sum: f64 = p.iter().sum();
+    check(p.iter().all(|x| *x >= 0.0) && (sum - 1.0).abs() <= PROBABILITY_TOLERANCE, || {
+        format!("borrower {id}: transition_probabilities must be non-negative and sum to 1, the sum is {sum}")
+    })?;
+    check(rating < p.len(), || format!("borrower {id}: rating {rating} is not one of the {} rating classes", p.len()))?;
+    check((0.0..=1.0).contains(&r2), || format!("borrower {id}: r2 must be in [0, 1], got {r2}"))?;
+    check((0.0..=1.0).contains(&eps), || format!("borrower {id}: eps must be in [0, 1], got {eps}"))?;
+    check(weights.iter().all(|x| x.is_finite()) && weights.iter().any(|x| *x != 0.0), || {
+        format!("borrower {id}: risk_factors must be finite and at least one weight must not be zero")
+    })?;
+    check(weights.len() == cov.ncols(), || {
+        format!("borrower {id}: {} risk factor weights given, the correlation matrix has {} factors", weights.len(), cov.ncols())
+    })
+}
+
+/// Weights per risk factor: `{factor: weight}` or one weight per factor
+#[derive(FromPyObject)]
+enum RiskFactors<'py> {
+    Sparse(HashMap<usize, f64>),
+    Dense(PyArrayLike1<'py, f64, AllowTypeChange>),
+}
+
+impl RiskFactors<'_> {
+    fn to_dense(&self, id: &str, num_factors: usize) -> PyResult<Vec<f64>> {
+        match self {
+            Self::Dense(w) => Ok(w.as_array().to_vec()),
+            Self::Sparse(map) => {
+                let mut dense = vec![0.0; num_factors];
+                for (&k, &w) in map {
+                    check(k < num_factors, || format!("borrower {id}: risk factor {k} exceeds the correlation matrix with {num_factors} factors"))?;
+                    dense[k] = w;
+                }
+                Ok(dense)
+            }
+        }
+    }
+}
+
+/// Attributes of the Python dataclass `Borrower`
+#[derive(FromPyObject)]
+struct BorrowerInput<'py> {
+    id: String,
+    risk_group: String,
+    rating: usize,
+    r2: f64,
+    eps: f64,
+    transition_probabilities: PyArrayLike1<'py, f64, AllowTypeChange>,
+    risk_factors: RiskFactors<'py>,
+    valuations: PyArrayLikeDyn<'py, f64, AllowTypeChange>,
+}
+
+impl BorrowerInput<'_> {
+    fn build(&self, cov: &Array2<f64>) -> PyResult<Borrower> {
+        let id = &self.id;
+        let p = self.transition_probabilities.as_array().to_vec();
+        let weights = self.risk_factors.to_dense(id, cov.ncols())?;
+        check_borrower(id, self.rating, self.r2, self.eps, &p, &weights, cov)?;
+
+        // One row per exposure, or a single exposure as a flat list
+        let val = self.valuations.as_array();
+        let ratings = val.shape().last().copied().unwrap_or(0);
+        check((1..=2).contains(&val.ndim()) && ratings == p.len() && !val.is_empty(), || {
+            format!("borrower {id}: valuations must have the shape (exposures, {}) or ({},), got {:?}", p.len(), p.len(), val.shape())
+        })?;
+        check(val.iter().all(|x| x.is_finite()), || format!("borrower {id}: valuations must be finite"))?;
+
+        let mut borrower = Borrower::new(weights, self.rating, self.r2, self.eps, p);
+        let val: Vec<f64> = val.iter().copied().collect();
+        for row in val.chunks(ratings) {
+            borrower.add_exposure(Exposure::new(row.to_vec()));
+        }
+        Ok(borrower)
+    }
+}
+
+/// Zero-copy, read-only numpy view of `data`, which is owned by the frozen class `owner`
+fn view<'py, T: PyClass>(owner: &Bound<'py, T>, data: &[f64]) -> Bound<'py, PyArray1<f64>> {
+    // SAFETY: the array keeps `owner` alive. All classes are frozen and never change or move the
+    // heap buffer of their vectors, and the array is made read-only before Python can see it.
+    let array = unsafe { PyArray1::borrow_from_array(&aview1(data), owner.clone().into_any()) };
+    array.readwrite().make_nonwriteable();
+    array
+}
+
+/// Shift of the systematic factors for importance sampling
+#[pyclass(frozen, module = "credit_portfolio_model")]
+struct MeanShift(portfolio::MeanShift);
+
+#[pymethods]
+impl MeanShift {
+    #[new]
+    #[pyo3(signature = (mu, *, defensive = 0.1))]
+    fn new(mu: PyArrayLike1<'_, f64, AllowTypeChange>, defensive: f64) -> PyResult<Self> {
+        let mu = mu.as_array().to_vec();
+        check(mu.iter().all(|x| x.is_finite()), || "mu must be finite".into())?;
+        check_defensive(defensive)?;
+        Ok(Self(portfolio::MeanShift::with_defensive(mu, defensive)))
+    }
+
+    #[getter]
+    fn mu<'py>(slf: &Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        view(slf, slf.get().0.mu())
+    }
+
+    #[getter]
+    fn defensive(&self) -> f64 {
+        self.0.defensive()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("MeanShift(mu={:?}, defensive={:?})", self.0.mu(), self.0.defensive())
+    }
+}
+
+fn check_defensive(defensive: f64) -> PyResult<()> {
+    check((0.0..1.0).contains(&defensive), || format!("defensive must be in [0, 1), got {defensive}"))
+}
+
+/// A portfolio with the ids of its borrowers in portfolio order, shared with its simulations
+struct Model {
+    portfolio: portfolio::Portfolio,
+    ids: Vec<String>,
+}
+
+#[pyclass(frozen, module = "credit_portfolio_model")]
+struct Portfolio(Arc<Model>);
+
+impl Portfolio {
+    fn from_parts(portfolio: portfolio::Portfolio, ids: Vec<String>) -> Self {
+        Self(Arc::new(Model { portfolio, ids }))
+    }
+
+    fn borrowers(&self) -> impl Iterator<Item = &Borrower> {
+        self.0.portfolio.iter_risk_group().flat_map(|rg| rg.iter_borrower())
+    }
+}
+
+#[pymethods]
+impl Portfolio {
+    #[new]
+    fn new(correlation: PyArrayLike2<'_, f64, AllowTypeChange>, borrowers: Vec<BorrowerInput<'_>>) -> PyResult<Self> {
+        let correlation = correlation.as_array();
+        let cov = Array2::from_shape_vec(correlation.dim(), correlation.iter().copied().collect()).expect("Same number of elements");
+        check_correlation(&cov)?;
+        check(!borrowers.is_empty(), || "borrowers must not be empty".into())?;
+
+        // Sorted by risk group like the csv input, so both give the same simulation
+        let mut seen = HashSet::new();
+        let mut groups: BTreeMap<&str, Vec<&BorrowerInput>> = BTreeMap::new();
+        for b in &borrowers {
+            check(seen.insert(b.id.as_str()), || format!("borrower {}: duplicate id", b.id))?;
+            groups.entry(&b.risk_group).or_default().push(b);
+        }
+        let mut ids = Vec::with_capacity(borrowers.len());
+        let mut risk_groups = Vec::with_capacity(groups.len());
+        for members in groups.into_values() {
+            let mut rg = RiskGroup::new();
+            for b in members {
+                rg.add_borrower(b.build(&cov)?);
+                ids.push(b.id.clone());
+            }
+            risk_groups.push(rg);
+        }
+        let mut pf = portfolio::Portfolio::new(cov);
+        risk_groups.into_iter().for_each(|rg| pf.add_risk_group(rg));
+        Ok(Self::from_parts(pf, ids))
+    }
+
+    #[staticmethod]
+    fn from_csv(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let files = [
+            input::CORRELATION_FILE, input::BORROWER_FILE, input::RISK_FACTOR_FILE,
+            input::TRANSITION_FILE, input::EXPOSURE_FILE, input::VALUATION_FILE,
+        ];
+        for file in files.map(|f| path.join(f)) {
+            if !file.is_file() {
+                return Err(PyFileNotFoundError::new_err(format!("input file {} not found", file.display())));
+            }
+        }
+        // Inconsistent files (e.g. an indefinite matrix) make the library panic
+        let result = py.detach(|| catch_unwind(AssertUnwindSafe(|| input::read_portfolio_with_ids(&path).map_err(|e| e.to_string()))));
+        let (pf, ids) = result
+            .unwrap_or_else(|panic| {
+                let msg = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
+                Err(msg.unwrap_or_else(|| "inconsistent data".into()))
+            })
+            .map_err(|e| PyValueError::new_err(format!("reading {}: {e}", path.display())))?;
+        check_correlation(pf.cov())?;
+        let pf = Self::from_parts(pf, ids);
+        for (id, b) in pf.0.ids.iter().zip(pf.borrowers()) {
+            let (p, w) = (b.migration_probabilities().to_vec(), b.risk_factor_weights().to_vec());
+            check_borrower(id, b.rating(), b.rho(), b.eps(), &p, &w, pf.0.portfolio.cov())?;
+        }
+        Ok(pf)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, num_risk_factors = 20, num_risk_groups = 1_000, num_borrowers = 2_000, num_ratings = 8, factors_per_borrower = 3, seed = 42))]
+    fn synthetic(
+        py: Python<'_>,
+        num_risk_factors: usize,
+        num_risk_groups: usize,
+        num_borrowers: usize,
+        num_ratings: usize,
+        factors_per_borrower: usize,
+        seed: u64,
+    ) -> PyResult<Self> {
+        check(num_risk_factors > 0 && factors_per_borrower > 0, || "num_risk_factors and factors_per_borrower must be positive".into())?;
+        check(num_risk_groups > 0 && num_borrowers >= num_risk_groups, || "at least one risk group and one borrower per risk group needed".into())?;
+        check(num_ratings >= 2, || "num_ratings must be at least 2".into())?;
+        let cfg = SyntheticConfig { num_risk_factors, num_risk_groups, num_borrowers, num_ratings, factors_per_borrower, seed };
+        let pf = py.detach(|| synthetic::portfolio(&cfg));
+        // Same ids as `input::write_portfolio`
+        let ids = (1..=num_borrowers).map(|b| format!("B{b:07}")).collect();
+        Ok(Self::from_parts(pf, ids))
+    }
+
+    #[getter]
+    fn borrower_ids(&self) -> Vec<String> {
+        self.0.ids.clone()
+    }
+
+    #[getter]
+    fn num_borrowers(&self) -> usize {
+        self.0.portfolio.num_borrower()
+    }
+
+    #[getter]
+    fn num_risk_groups(&self) -> usize {
+        self.0.portfolio.iter_risk_group().count()
+    }
+
+    #[getter]
+    fn num_risk_factors(&self) -> usize {
+        self.0.portfolio.cov().ncols()
+    }
+
+    #[getter]
+    fn correlation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let cov = self.0.portfolio.cov();
+        PyArray1::from_iter(py, cov.iter().copied()).reshape(cov.dim())
+    }
+
+    #[getter]
+    fn expected_loss(&self) -> f64 {
+        self.0.portfolio.expected_loss()
+    }
+
+    #[getter]
+    fn borrower_expected_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.borrowers().map(|b| b.expected_loss()).collect::<Vec<_>>().into_pyarray(py)
+    }
+
+    #[pyo3(signature = (num_trials, *, chunk_size = 10_000, seed = 0, shift = None, progress = false))]
+    fn simulate(&self, py: Python<'_>, num_trials: usize, chunk_size: usize, seed: u64, shift: Option<&MeanShift>, progress: bool) -> PyResult<Simulation> {
+        check_trials("num_trials", num_trials, chunk_size)?;
+        let mut cfg = SimulationConfig::new(num_trials, chunk_size, seed);
+        if let Some(MeanShift(shift)) = shift {
+            check(shift.mu().len() == self.num_risk_factors(), || {
+                format!("shift has {} values, the portfolio has {} risk factors", shift.mu().len(), self.num_risk_factors())
+            })?;
+            cfg = cfg.with_shift(shift.clone());
+        }
+        let result = py.detach(|| {
+            let bar = ProgressBar::start("Simulation", num_trials as u64, progress);
+            self.0.portfolio.run(&cfg.clone().with_progress(bar.progress()))
+        });
+        check(result.weights.iter().flatten().all(|w| w.is_finite()), || "shift is too large, the likelihood ratios overflow".into())?;
+        Ok(Simulation { model: self.0.clone(), cfg, result, distribution: OnceLock::new() })
+    }
+
+    #[pyo3(signature = (level = 0.999, *, pilot_trials = 100_000, iterations = 4, rare_fraction = 0.05, defensive = 0.1, chunk_size = 10_000, seed = 0, progress = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn calibrate_shift(
+        &self,
+        py: Python<'_>,
+        level: f64,
+        pilot_trials: usize,
+        iterations: usize,
+        rare_fraction: f64,
+        defensive: f64,
+        chunk_size: usize,
+        seed: u64,
+        progress: bool,
+    ) -> PyResult<MeanShift> {
+        check_level("level", level)?;
+        check_level("rare_fraction", rare_fraction)?;
+        check_trials("pilot_trials", pilot_trials, chunk_size)?;
+        check_defensive(defensive)?;
+        Ok(MeanShift(py.detach(|| {
+            let bar = ProgressBar::start("IS calibration", pilot_trials.saturating_mul(iterations) as u64, progress);
+            let cal = CalibrationConfig {
+                pilot_trials,
+                level,
+                iterations,
+                rare_fraction,
+                defensive,
+                // Same pilot seed as the binary, different from the one of the simulation
+                seed: seed ^ CalibrationConfig::default().seed,
+                progress: Some(bar.progress()),
+            };
+            self.0.portfolio.calibrate_shift(&cal, chunk_size)
+        })))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Portfolio(num_borrowers={}, num_risk_groups={}, num_risk_factors={})",
+            self.num_borrowers(),
+            self.num_risk_groups(),
+            self.num_risk_factors()
+        )
+    }
+}
+
+#[pyclass(frozen, module = "credit_portfolio_model")]
+struct Simulation {
+    model: Arc<Model>,
+    cfg: SimulationConfig,
+    result: portfolio::Simulation,
+    /// Sorted losses, built when the first risk measure is requested
+    distribution: OnceLock<LossDistribution>,
+}
+
+impl Simulation {
+    /// Evaluate `f` on the loss distribution without holding the GIL
+    fn measure<T: Send>(&self, py: Python<'_>, f: impl FnOnce(&LossDistribution) -> T + Send) -> T {
+        py.detach(|| f(self.distribution.get_or_init(|| self.result.distribution())))
+    }
+}
+
+#[pymethods]
+impl Simulation {
+    #[getter]
+    fn losses<'py>(slf: &Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        view(slf, &slf.get().result.losses)
+    }
+
+    #[getter]
+    fn weights<'py>(slf: &Bound<'py, Self>) -> Option<Bound<'py, PyArray1<f64>>> {
+        slf.get().result.weights.as_ref().map(|w| view(slf, w))
+    }
+
+    #[getter]
+    fn borrower_expected_loss<'py>(slf: &Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        view(slf, slf.get().result.expected_loss.as_slice().expect("Contiguous array"))
+    }
+
+    #[getter]
+    fn borrower_ids(&self) -> Vec<String> {
+        self.model.ids.clone()
+    }
+
+    #[getter]
+    fn num_trials(&self) -> usize {
+        self.cfg.num_trials
+    }
+
+    #[getter]
+    fn chunk_size(&self) -> usize {
+        self.cfg.chunk_size
+    }
+
+    #[getter]
+    fn seed(&self) -> u64 {
+        self.cfg.seed
+    }
+
+    #[getter]
+    fn mean(&self, py: Python<'_>) -> f64 {
+        self.measure(py, |d| d.mean())
+    }
+
+    #[getter]
+    fn std_dev(&self, py: Python<'_>) -> f64 {
+        self.measure(py, |d| d.std_dev())
+    }
+
+    #[getter]
+    fn total_weight(&self, py: Python<'_>) -> f64 {
+        self.measure(py, |d| d.total_mass())
+    }
+
+    #[getter]
+    fn effective_sample_size(&self, py: Python<'_>) -> f64 {
+        self.measure(py, |d| d.effective_sample_size())
+    }
+
+    fn value_at_risk(&self, py: Python<'_>, level: f64) -> PyResult<f64> {
+        check_level("level", level)?;
+        Ok(self.measure(py, |d| d.value_at_risk(level)))
+    }
+
+    fn expected_shortfall(&self, py: Python<'_>, level: f64) -> PyResult<f64> {
+        check_level("level", level)?;
+        Ok(self.measure(py, |d| d.expected_shortfall(level)))
+    }
+
+    #[pyo3(signature = (level, *, progress = false))]
+    fn es_contributions(&self, py: Python<'_>, level: f64, progress: bool) -> PyResult<Contributions> {
+        check_level("level", level)?;
+        let result = py.detach(|| {
+            let bar = ProgressBar::start("Contributions", self.cfg.num_trials as u64, progress);
+            let cfg = self.cfg.clone().with_progress(bar.progress());
+            self.model.portfolio.es_contributions(&cfg, &self.result, level)
+        });
+        Ok(Contributions { model: self.model.clone(), result })
+    }
+
+    fn __repr__(&self) -> String {
+        let is = if self.cfg.shift.is_some() { ", importance sampling" } else { "" };
+        format!("<Simulation of {} trials, seed {}{is}>", self.cfg.num_trials, self.cfg.seed)
+    }
+}
+
+#[pyclass(frozen, module = "credit_portfolio_model")]
+struct Contributions {
+    model: Arc<Model>,
+    result: portfolio::Contributions,
+}
+
+#[pymethods]
+impl Contributions {
+    #[getter]
+    fn level(&self) -> f64 {
+        self.result.tail.level
+    }
+
+    #[getter]
+    fn value_at_risk(&self) -> f64 {
+        self.result.tail.var
+    }
+
+    #[getter]
+    fn expected_shortfall(&self) -> f64 {
+        self.result.expected_shortfall
+    }
+
+    #[getter]
+    fn borrower_ids(&self) -> Vec<String> {
+        self.model.ids.clone()
+    }
+
+    #[getter]
+    fn values<'py>(slf: &Bound<'py, Self>) -> Bound<'py, PyArray1<f64>> {
+        view(slf, slf.get().result.borrower.as_slice().expect("Contiguous array"))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<Contributions to the expected shortfall {} at level {}>", self.result.expected_shortfall, self.result.tail.level)
+    }
+}
+
+#[pymodule]
+mod _core {
+    #[pymodule_export]
+    use super::{Contributions, MeanShift, Portfolio, Simulation};
+}
