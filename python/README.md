@@ -84,12 +84,47 @@ sim = pf.simulate(1_000_000, shift=shift)
 sim.expected_shortfall(0.999)   # all risk measures take the likelihood ratios `sim.weights` into account
 ```
 
-Good to know:
+A simulation can be continued, with the same result as simulating all trials at once:
+
+```python
+sim = pf.simulate(100_000)
+sim = sim.extend(400_000)       # 500,000 trials in total
+```
+
+## Dashboard
+The dashboard shows the loss distribution, the risk measures and the clients with the largest risk contributions in
+the browser, while the simulation is running:
+
+```sh
+uv run cpm-dashboard ../data/sample                 # simulates the portfolio right away
+uv run cpm-dashboard                                # load the csv files on the page, or a random demo portfolio
+uv run cpm-dashboard ../data/sample --trials 5000000 --level 0.99 --importance-sampling
+```
+
+or from Python, which also works for a portfolio built in Python:
+
+```python
+from credit_portfolio_model import dashboard
+
+dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs until Ctrl-C
+```
+
+* The simulation runs in batches. After every batch the page updates and adds a point to the charts of the results by
+  number of trials, with their 95% confidence intervals. The slider goes back to the results after fewer trials
+* The top clients are ranked by their contribution to the expected shortfall, or by expected loss or current value.
+  While the simulation runs, the contributions are estimates; they are computed exactly after the last trial. Both need
+  extra simulations of the same trials, so a run takes about three times as long as `simulate` alone
+* The results are those of `simulate` with the same seed and `chunk_size=1_000`
+* A simulation can be paused, and continued with more trials
+* The page is served by Python itself, without further packages or internet access, and only to this computer.
+  There is no login, so think twice before using `--host` to open it to the network
+
+## Good to know
 
 * Results per borrower are in the order of `borrower_ids`: sorted by risk group, not in the order of the input
 * The same input, seed, number of trials and chunk size give the same losses as the command line tool
 * Invalid input raises a `ValueError` that names the borrower
 * The arrays of a simulation are read-only views without a copy, use `.copy()` to modify them
 * The simulation uses all cores and releases the GIL. The environment variable `RAYON_NUM_THREADS` limits the number
-  of threads. A running simulation cannot be interrupted with Ctrl-C before it is finished; `progress=True` shows a
-  progress bar in the terminal
+  of threads. A running simulation cannot be interrupted with Ctrl-C before it is finished, except by simulating in
+  steps with `extend`; `progress=True` shows a progress bar in the terminal

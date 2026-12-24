@@ -310,6 +310,9 @@ pub struct SimulationConfig {
     pub chunk_size: usize,
     /// Seed of the random number generator
     pub seed: u64,
+    /// Number of chunks of the same seed to skip, to continue an earlier run: a run of `n` chunks
+    /// followed by one with `first_chunk = n` gives the trials of a single longer run
+    pub first_chunk: usize,
     /// Optional importance sampling shift of the systematic normals
     pub shift: Option<MeanShift>,
     /// Force the dense (`Some(true)`) or sparse (`Some(false)`) systematic factors, for tests
@@ -321,7 +324,13 @@ pub struct SimulationConfig {
 impl SimulationConfig {
     /// Plain Monte Carlo with `num_trials` trials in chunks of `chunk_size`
     pub fn new(num_trials: usize, chunk_size: usize, seed: u64) -> Self {
-        Self { num_trials, chunk_size, seed, shift: None, force_dense: None, progress: None }
+        Self { num_trials, chunk_size, seed, first_chunk: 0, shift: None, force_dense: None, progress: None }
+    }
+
+    /// Same configuration, continuing after the first `first_chunk` chunks of the seed
+    pub fn with_first_chunk(mut self, first_chunk: usize) -> Self {
+        self.first_chunk = first_chunk;
+        self
     }
 
     /// Same configuration with an importance sampling shift
@@ -351,6 +360,21 @@ impl Simulation {
     /// Weighted loss distribution for VaR, expected shortfall and the like
     pub fn distribution(&self) -> LossDistribution {
         LossDistribution::new(&self.losses, self.weights.as_deref())
+    }
+
+    /// Append the trials of `next`, the continuation of this run (see
+    /// [`SimulationConfig::first_chunk`])
+    pub fn append(&mut self, next: Simulation) {
+        assert_eq!(self.weights.is_some(), next.weights.is_some(), "Both runs need the same shift");
+        let (n, m) = (self.losses.len() as f64, next.losses.len() as f64);
+        if m == 0.0 {
+            return;
+        }
+        self.expected_loss.zip_mut_with(&next.expected_loss, |a, b| *a = (*a * n + b * m) / (n + m));
+        self.losses.extend(next.losses);
+        if let (Some(w), Some(next)) = (&mut self.weights, next.weights) {
+            w.extend(next);
+        }
     }
 }
 
@@ -695,8 +719,10 @@ impl Portfolio {
     /// Streams of every chunk: one for the systematic, one for the idiosyncratic random numbers.
     /// They are `2^128` steps apart within the xoshiro256++ sequence of `seed`. The idiosyncratic
     /// one seeds the [`NormalRng`] of the chunk.
-    fn chunk_rngs(seed: u64, num_chunks: usize) -> Vec<(SimRng, SimRng)> {
+    /// The streams of the first `first_chunk` chunks are skipped.
+    fn chunk_rngs(seed: u64, first_chunk: usize, num_chunks: usize) -> Vec<(SimRng, SimRng)> {
         let mut base = crate::normal::seeded(seed);
+        (0..2 * first_chunk).for_each(|_| base.jump());
         (0..num_chunks)
             .map(|_| {
                 let a = base.clone();
@@ -757,10 +783,19 @@ impl Portfolio {
         let tail = dist.tail_split(level);
         let expected_shortfall = dist.expected_shortfall(level);
         drop(dist);
-        let (_, _, el, _) = self.run_inner(cfg, Some((&sim.losses, &tail)), false);
-        let mut borrower = Array1::from(el);
+        let mut borrower = self.tail_losses(cfg, &sim.losses, &tail);
         borrower /= cfg.num_trials as f64 * (1.0 - level);
         Contributions { tail, expected_shortfall, borrower }
+    }
+
+    /// Sum of the losses of every borrower in the tail, `\sum_t w_t c_t L_{b,t}`, over the trials
+    /// of `cfg`. `losses` are the losses of these trials in an earlier [`Portfolio::run`].
+    ///
+    /// The tail can come from a longer run that `cfg` is only a part of, so the contributions of
+    /// a run can be summed up piece by piece.
+    pub fn tail_losses(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit) -> Array1<f64> {
+        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false);
+        Array1::from(el)
     }
 
     /// Cross-entropy calibration of the importance sampling shift for the tail at `cal.level`.
@@ -823,7 +858,7 @@ impl Portfolio {
         let mut weights = cfg.shift.as_ref().map(|_| vec![0_f64; num_trials]);
         let mut normals = want_normals.then(|| vec![0_f64; num_trials * k]);
         let out_borr = Mutex::new(vec![0_f64; self.num_borrower]);
-        let rngs = Self::chunk_rngs(cfg.seed, num_chunks);
+        let rngs = Self::chunk_rngs(cfg.seed, cfg.first_chunk, num_chunks);
         let plan = self.plan(cfg.force_dense);
         let batch = self.batch_size().min(chunk_size);
 

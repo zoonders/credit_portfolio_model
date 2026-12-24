@@ -18,6 +18,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.scripts]
+cpm-dashboard = "credit_portfolio_model.dashboard:main"
+
 [project.urls]
 Repository = "https://github.com/zoonders/credit_portfolio_model"
 

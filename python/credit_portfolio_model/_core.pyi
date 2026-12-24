@@ -57,6 +57,10 @@ class Portfolio:
     def borrower_expected_loss(self) -> NDArray[np.float64]:
         """Analytical expected loss per borrower."""
 
+    @property
+    def borrower_value(self) -> NDArray[np.float64]:
+        """Current valuation of all exposures per borrower."""
+
     def simulate(
         self,
         num_trials: int,
@@ -146,6 +150,23 @@ class Simulation:
 
     def expected_shortfall(self, level: float) -> float:
         """Expected shortfall: the mean of the worst `1 - level` of the losses."""
+
+    def extend(self, num_trials: int) -> Simulation:
+        """Simulation with `num_trials` more trials, this one is not changed.
+
+        The result is the same as simulating all trials at once. The number of trials so far must
+        be a multiple of `chunk_size`.
+        """
+
+    def tail_losses(
+        self, level: float, *, first_trial: int = 0, num_trials: int | None = None
+    ) -> NDArray[np.float64]:
+        """Sum of the losses of every borrower over the trials in the tail beyond `level`.
+
+        Divided by `(1 - level) * num_trials` of the simulation, this is `es_contributions`. It can
+        be summed up over parts of the trials, which must be full chunks of `chunk_size` trials.
+        Every part takes about as long as simulating its trials.
+        """
 
     def es_contributions(self, level: float, *, progress: bool = False) -> Contributions:
         """Contributions of the borrowers to the expected shortfall at `level`.

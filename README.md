@@ -179,7 +179,8 @@ uv sync
 uv run python -c "import credit_portfolio_model as cpm; print(cpm.Portfolio.from_csv('../data/sample').simulate(100_000).expected_shortfall(0.99))"
 ```
 
-See [python/README.md](python/README.md) for the API.
+See [python/README.md](python/README.md) for the API. `uv run cpm-dashboard ../data/sample` shows the loss distribution
+and the top clients live in the browser while the simulation is running.
 
 ## Performance
 The simulation processes trials in batches. Per batch, the systematic factors of all trials are computed first, then
