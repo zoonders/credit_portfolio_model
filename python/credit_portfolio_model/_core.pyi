@@ -1,0 +1,170 @@
+from collections.abc import Sequence
+from os import PathLike
+from typing import final
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+from . import Borrower
+
+__all__ = ["Contributions", "MeanShift", "Portfolio", "Simulation"]
+
+@final
+class Portfolio:
+    """Portfolio of borrowers with correlated rating migrations.
+
+    Results per borrower are in the order of `borrower_ids`: sorted by risk group, and in the
+    order of the input within a risk group.
+    """
+
+    def __new__(cls, correlation: ArrayLike, borrowers: Sequence[Borrower]) -> Portfolio:
+        """Build a portfolio from the correlation matrix of the risk factors and its borrowers.
+
+        Raises `ValueError` if the input is invalid.
+        """
+
+    @staticmethod
+    def from_csv(path: str | PathLike[str]) -> Portfolio:
+        """Read the six input csv files of the command line tool from directory `path`."""
+
+    @staticmethod
+    def synthetic(
+        *,
+        num_risk_factors: int = 20,
+        num_risk_groups: int = 1_000,
+        num_borrowers: int = 2_000,
+        num_ratings: int = 8,
+        factors_per_borrower: int = 3,
+        seed: int = 42,
+    ) -> Portfolio:
+        """Random but reproducible portfolio for tests and benchmarks."""
+
+    @property
+    def borrower_ids(self) -> list[str]: ...
+    @property
+    def num_borrowers(self) -> int: ...
+    @property
+    def num_risk_groups(self) -> int: ...
+    @property
+    def num_risk_factors(self) -> int: ...
+    @property
+    def correlation(self) -> NDArray[np.float64]: ...
+    @property
+    def expected_loss(self) -> float:
+        """Analytical expected loss."""
+
+    @property
+    def borrower_expected_loss(self) -> NDArray[np.float64]:
+        """Analytical expected loss per borrower."""
+
+    def simulate(
+        self,
+        num_trials: int,
+        *,
+        chunk_size: int = 10_000,
+        seed: int = 0,
+        shift: MeanShift | None = None,
+        progress: bool = False,
+    ) -> Simulation:
+        """Simulate the portfolio loss, in parallel on all cores.
+
+        The result depends on `num_trials`, `chunk_size` and `seed`, not on the number of threads.
+        `shift` turns on importance sampling, see `calibrate_shift`. `progress` draws a progress
+        bar on the stderr of the process.
+        """
+
+    def calibrate_shift(
+        self,
+        level: float = 0.999,
+        *,
+        pilot_trials: int = 100_000,
+        iterations: int = 4,
+        rare_fraction: float = 0.05,
+        defensive: float = 0.1,
+        chunk_size: int = 10_000,
+        seed: int = 0,
+        progress: bool = False,
+    ) -> MeanShift:
+        """Find the importance sampling shift for the tail at confidence level `level`.
+
+        Runs at most `iterations` pilot simulations of `pilot_trials` trials. `defensive` is the
+        share of trials that stay unshifted. The same `seed` can be used for `simulate`, the
+        pilot runs derive their own seeds from it.
+        """
+
+@final
+class MeanShift:
+    """Shift of the systematic factors for importance sampling."""
+
+    def __new__(cls, mu: ArrayLike, *, defensive: float = 0.1) -> MeanShift: ...
+    @property
+    def mu(self) -> NDArray[np.float64]:
+        """Shift of the independent normals behind the risk factors (read-only)."""
+
+    @property
+    def defensive(self) -> float:
+        """Share of trials that stay unshifted."""
+
+@final
+class Simulation:
+    """Simulated loss distribution. The arrays are read-only views, use `.copy()` to modify."""
+
+    @property
+    def losses(self) -> NDArray[np.float64]:
+        """Portfolio loss of every trial, in trial order."""
+
+    @property
+    def weights(self) -> NDArray[np.float64] | None:
+        """Likelihood ratio of every trial, `None` without importance sampling."""
+
+    @property
+    def borrower_expected_loss(self) -> NDArray[np.float64]:
+        """Simulated expected loss per borrower, in the order of `borrower_ids`."""
+
+    @property
+    def borrower_ids(self) -> list[str]: ...
+    @property
+    def num_trials(self) -> int: ...
+    @property
+    def chunk_size(self) -> int: ...
+    @property
+    def seed(self) -> int: ...
+    @property
+    def mean(self) -> float:
+        """Mean loss (weighted with importance sampling, like all risk measures)."""
+
+    @property
+    def std_dev(self) -> float: ...
+    @property
+    def total_weight(self) -> float:
+        """Mean likelihood ratio, close to 1 if the importance sampling works well."""
+
+    @property
+    def effective_sample_size(self) -> float: ...
+    def value_at_risk(self, level: float) -> float:
+        """Value at risk: the lower `level`-quantile of the loss, not interpolated."""
+
+    def expected_shortfall(self, level: float) -> float:
+        """Expected shortfall: the mean of the worst `1 - level` of the losses."""
+
+    def es_contributions(self, level: float, *, progress: bool = False) -> Contributions:
+        """Contributions of the borrowers to the expected shortfall at `level`.
+
+        Simulates the same trials a second time, so it takes about as long as `simulate`.
+        """
+
+@final
+class Contributions:
+    """Contributions of the borrowers to the expected shortfall (Euler allocation)."""
+
+    @property
+    def level(self) -> float: ...
+    @property
+    def value_at_risk(self) -> float: ...
+    @property
+    def expected_shortfall(self) -> float: ...
+    @property
+    def borrower_ids(self) -> list[str]: ...
+    @property
+    def values(self) -> NDArray[np.float64]:
+        """Contribution per borrower, adds up to `expected_shortfall` (read-only)."""

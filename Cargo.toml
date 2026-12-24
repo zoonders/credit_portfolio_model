@@ -39,3 +39,7 @@ path = "src/lib.rs"
 [[bench]]
 name = "simulate_benchmark"
 harness = false
+
+# The Python bindings are a separate package, so that the crate itself does not depend on PyO3
+[workspace]
+members = ["python"]

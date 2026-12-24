@@ -42,7 +42,8 @@ impl Borrower {
         let cum_p: Vec<f64> = p_mig.iter()
            .scan(0.0_f64, |sum, &x| {
                *sum += x;
-               Some(*sum)
+               // Rounding may lift the sum slightly above 1 before the last class
+               Some(if *sum > 1.0 && *sum < 1.0 + 1e-6 { 1.0 } else { *sum })
            }).collect();
 
         // Convert to normal distribution for all but last value

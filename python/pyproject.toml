@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "credit-portfolio-model"
+description = "Simulation of a factor model to calculate the loss distribution of a credit portfolio"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+# Taken from python/Cargo.toml
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Office/Business :: Financial",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/zoonders/credit_portfolio_model"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.maturin]
+module-name = "credit_portfolio_model._core"
+# `uv sync` installs an editable package: build it optimized, too
+editable-profile = "release"
+
+[tool.uv]
+# Rebuild the extension on `uv sync` / `uv run` if any of the Rust code changed
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "../Cargo.toml" },
+    { file = "../Cargo.lock" },
+    { file = "../src/**/*.rs" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
