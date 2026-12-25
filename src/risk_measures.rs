@@ -156,6 +156,18 @@ impl LossDistribution {
         self.tail_split(level).var
     }
 
+    /// 95% confidence interval of the level that the value at risk at `level` really has, given the
+    /// limited number of trials. The values at risk at both ends are a confidence interval of the
+    /// value at risk. `None` if there are too few trials beyond `level` for it.
+    pub fn level_interval(&self, level: f64) -> Option<(f64, f64)> {
+        let var = self.value_at_risk(level);
+        let (p, p2) = self.sorted.iter().rev().take_while(|(l, _)| *l >= var).fold((0.0, 0.0), |(p, p2), (_, w)| (p + w, p2 + w * w));
+        let (p, p2) = (p / self.n, p2 / self.n);
+        let shift = 1.96 * ((p2 - p * p).max(0.0) / self.n).sqrt();
+        let (low, high) = (level - shift, level + shift);
+        (shift > 0.0 && low > 0.0 && (1.0 - high) * self.n >= 1.0).then_some((low, high))
+    }
+
     /// Expected shortfall `ES_q`
     pub fn expected_shortfall(&self, level: f64) -> f64 {
         let var = self.value_at_risk(level);

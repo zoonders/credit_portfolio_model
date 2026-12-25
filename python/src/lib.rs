@@ -4,6 +4,7 @@
 //! Python first and raise a `ValueError` instead. All long computations release the GIL.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -16,7 +17,8 @@ use credit_portfolio_model::linalg::{Cholesky, UPLO};
 use credit_portfolio_model::portfolio::{self, CalibrationConfig, SimulationConfig};
 use credit_portfolio_model::progress::ProgressBar;
 use credit_portfolio_model::risk_group::RiskGroup;
-use credit_portfolio_model::risk_measures::LossDistribution;
+use credit_portfolio_model::risk_measures::{LossDistribution, TailSplit};
+use credit_portfolio_model::scenario::Scenario;
 use credit_portfolio_model::synthetic::{self, SyntheticConfig};
 use credit_portfolio_model::input;
 use ndarray::Array2;
@@ -25,6 +27,7 @@ use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArrayLike1, PyAr
 use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::PyClass;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 // Written as literals in the signatures below, so that `help()` shows them
 const _: () = assert!(portfolio::MeanShift::DEFAULT_DEFENSIVE == 0.1);
@@ -178,18 +181,29 @@ fn check_defensive(defensive: f64) -> PyResult<()> {
     check((0.0..1.0).contains(&defensive), || format!("defensive must be in [0, 1), got {defensive}"))
 }
 
-/// A portfolio with the ids of its borrowers in portfolio order, shared with its simulations
+/// A portfolio with the ids of its borrowers and risk groups in portfolio order, shared with its
+/// simulations
 struct Model {
     portfolio: portfolio::Portfolio,
     ids: Vec<String>,
+    risk_groups: Vec<String>,
 }
 
 #[pyclass(frozen, module = "credit_portfolio_model")]
 struct Portfolio(Arc<Model>);
 
 impl Portfolio {
-    fn from_parts(portfolio: portfolio::Portfolio, ids: Vec<String>) -> Self {
-        Self(Arc::new(Model { portfolio, ids }))
+    fn from_parts(portfolio: portfolio::Portfolio, ids: Vec<String>, risk_groups: Vec<String>) -> Self {
+        Self(Arc::new(Model { portfolio, ids, risk_groups }))
+    }
+
+    fn index(&self, id: &str) -> PyResult<usize> {
+        self.0.ids.iter().position(|x| x == id).ok_or_else(|| PyValueError::new_err(format!("unknown borrower {id}")))
+    }
+
+    /// Risk group of every borrower
+    fn group_ids(&self) -> impl Iterator<Item = &String> {
+        self.0.portfolio.iter_risk_group().zip(&self.0.risk_groups).flat_map(|(rg, id)| std::iter::repeat_n(id, rg.num_borrower()))
     }
 
     fn borrowers(&self) -> impl Iterator<Item = &Borrower> {
@@ -215,6 +229,7 @@ impl Portfolio {
         }
         let mut ids = Vec::with_capacity(borrowers.len());
         let mut risk_groups = Vec::with_capacity(groups.len());
+        let group_ids = groups.keys().map(|id| id.to_string()).collect();
         for members in groups.into_values() {
             let mut rg = RiskGroup::new();
             for b in members {
@@ -225,7 +240,7 @@ impl Portfolio {
         }
         let mut pf = portfolio::Portfolio::new(cov);
         risk_groups.into_iter().for_each(|rg| pf.add_risk_group(rg));
-        Ok(Self::from_parts(pf, ids))
+        Ok(Self::from_parts(pf, ids, group_ids))
     }
 
     #[staticmethod]
@@ -240,15 +255,15 @@ impl Portfolio {
             }
         }
         // Inconsistent files (e.g. an indefinite matrix) make the library panic
-        let result = py.detach(|| catch_unwind(AssertUnwindSafe(|| input::read_portfolio_with_ids(&path).map_err(|e| e.to_string()))));
-        let (pf, ids) = result
+        let result = py.detach(|| catch_unwind(AssertUnwindSafe(|| input::read_portfolio_with_names(&path).map_err(|e| e.to_string()))));
+        let (pf, names) = result
             .unwrap_or_else(|panic| {
                 let msg = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
                 Err(msg.unwrap_or_else(|| "inconsistent data".into()))
             })
             .map_err(|e| PyValueError::new_err(format!("reading {}: {e}", path.display())))?;
         check_correlation(pf.cov())?;
-        let pf = Self::from_parts(pf, ids);
+        let pf = Self::from_parts(pf, names.borrowers, names.risk_groups);
         for (id, b) in pf.0.ids.iter().zip(pf.borrowers()) {
             let (p, w) = (b.migration_probabilities().to_vec(), b.risk_factor_weights().to_vec());
             check_borrower(id, b.rating(), b.rho(), b.eps(), &p, &w, pf.0.portfolio.cov())?;
@@ -274,7 +289,64 @@ impl Portfolio {
         let pf = py.detach(|| synthetic::portfolio(&cfg));
         // Same ids as `input::write_portfolio`
         let ids = (1..=num_borrowers).map(|b| format!("B{b:07}")).collect();
-        Ok(Self::from_parts(pf, ids))
+        let risk_groups = (1..=num_risk_groups).map(|g| format!("RG{g:06}")).collect();
+        Ok(Self::from_parts(pf, ids, risk_groups))
+    }
+
+    /// The Python dataclass `Borrower`
+    fn borrower<'py>(&self, py: Python<'py>, id: &str) -> PyResult<Bound<'py, PyAny>> {
+        let index = self.index(id)?;
+        let b = self.borrowers().nth(index).expect("One borrower per id");
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("id", id)?;
+        kwargs.set_item("risk_group", self.group_ids().nth(index))?;
+        kwargs.set_item("rating", b.rating())?;
+        kwargs.set_item("r2", b.rho())?;
+        kwargs.set_item("eps", b.eps())?;
+        kwargs.set_item("transition_probabilities", b.migration_probabilities().to_vec())?;
+        let weights: BTreeMap<usize, f64> = b.risk_factor_weights().iter().copied().enumerate().filter(|(_, w)| *w != 0.0).collect();
+        kwargs.set_item("risk_factors", weights)?;
+        kwargs.set_item("valuations", b.exposures().iter().map(|e| e.valuations().to_vec()).collect::<Vec<_>>())?;
+        py.import("credit_portfolio_model")?.getattr("Borrower")?.call((), Some(&kwargs))
+    }
+
+    fn asset_correlation<'py>(&self, py: Python<'py>, id: &str) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let index = self.index(id)?;
+        Ok(py.detach(|| self.0.portfolio.asset_correlation(index)).to_vec().into_pyarray(py))
+    }
+
+    #[pyo3(signature = (*, scale = None, factor_shift = None, downgrade = 0))]
+    fn scenario(
+        &self,
+        py: Python<'_>,
+        scale: Option<HashMap<String, f64>>,
+        factor_shift: Option<PyArrayLike1<'_, f64, AllowTypeChange>>,
+        downgrade: usize,
+    ) -> PyResult<Self> {
+        let mut scenario = Scenario { downgrade, ..Default::default() };
+        if let Some(scale) = scale {
+            let index: HashMap<&str, usize> = self.0.ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+            scenario.scale = vec![1.0; self.num_borrowers()];
+            for (id, s) in scale {
+                let i = *index.get(id.as_str()).ok_or_else(|| PyValueError::new_err(format!("unknown borrower {id}")))?;
+                check(s.is_finite() && s >= 0.0, || format!("borrower {id}: scale must be finite and not negative, got {s}"))?;
+                scenario.scale[i] = s;
+            }
+        }
+        if let Some(shift) = factor_shift {
+            scenario.factor_shift = shift.as_array().to_vec();
+            check(scenario.factor_shift.iter().all(|x| x.is_finite()), || "factor_shift must be finite".into())?;
+            check(scenario.factor_shift.len() == self.num_risk_factors(), || {
+                format!("factor_shift has {} values, the portfolio has {} risk factors", scenario.factor_shift.len(), self.num_risk_factors())
+            })?;
+        }
+        let pf = py.detach(|| self.0.portfolio.under(&scenario));
+        Ok(Self::from_parts(pf, self.0.ids.clone(), self.0.risk_groups.clone()))
+    }
+
+    #[getter]
+    fn borrower_risk_group(&self) -> Vec<String> {
+        self.group_ids().cloned().collect()
     }
 
     #[getter]
@@ -394,6 +466,20 @@ impl Simulation {
     fn measure<T: Send>(&self, py: Python<'_>, f: impl FnOnce(&LossDistribution) -> T + Send) -> T {
         py.detach(|| f(self.distribution.get_or_init(|| self.result.distribution())))
     }
+
+    /// Configuration and range of a part of the trials, and the tail of all of them
+    fn tail_part(&self, py: Python<'_>, level: f64, first_trial: usize, num_trials: Option<usize>) -> PyResult<(SimulationConfig, Range<usize>, TailSplit)> {
+        check_level("level", level)?;
+        let (total, chunk_size) = (self.cfg.num_trials, self.cfg.chunk_size);
+        let end = num_trials.map_or(total, |n| first_trial.saturating_add(n));
+        check(first_trial < end && end <= total, || format!("the trials {first_trial}..{end} are not a part of the {total} trials"))?;
+        check(first_trial.is_multiple_of(chunk_size) && (end == total || end.is_multiple_of(chunk_size)), || {
+            format!("the trials {first_trial}..{end} must be full chunks of {chunk_size} trials")
+        })?;
+        let tail = self.measure(py, |d| d.tail_split(level));
+        let cfg = SimulationConfig { num_trials: end - first_trial, first_chunk: first_trial / chunk_size, ..self.cfg.clone() };
+        Ok((cfg, first_trial..end, tail))
+    }
 }
 
 #[pymethods]
@@ -492,17 +578,24 @@ impl Simulation {
 
     #[pyo3(signature = (level, *, first_trial = 0, num_trials = None))]
     fn tail_losses<'py>(&self, py: Python<'py>, level: f64, first_trial: usize, num_trials: Option<usize>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        check_level("level", level)?;
-        let (total, chunk_size) = (self.cfg.num_trials, self.cfg.chunk_size);
-        let end = num_trials.map_or(total, |n| first_trial.saturating_add(n));
-        check(first_trial < end && end <= total, || format!("the trials {first_trial}..{end} are not a part of the {total} trials"))?;
-        check(first_trial.is_multiple_of(chunk_size) && (end == total || end.is_multiple_of(chunk_size)), || {
-            format!("the trials {first_trial}..{end} must be full chunks of {chunk_size} trials")
-        })?;
-        let tail = self.measure(py, |d| d.tail_split(level));
-        let cfg = SimulationConfig { num_trials: end - first_trial, first_chunk: first_trial / chunk_size, ..self.cfg.clone() };
-        let sums = py.detach(|| self.model.portfolio.tail_losses(&cfg, &self.result.losses[first_trial..end], &tail));
+        let (cfg, trials, tail) = self.tail_part(py, level, first_trial, num_trials)?;
+        let sums = py.detach(|| self.model.portfolio.tail_losses(&cfg, &self.result.losses[trials], &tail));
         Ok(sums.to_vec().into_pyarray(py))
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (level, *, first_trial = 0, num_trials = None))]
+    fn tail_migrations<'py>(
+        &self,
+        py: Python<'py>,
+        level: f64,
+        first_trial: usize,
+        num_trials: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>)> {
+        let (cfg, trials, tail) = self.tail_part(py, level, first_trial, num_trials)?;
+        let (sums, migrations) = py.detach(|| self.model.portfolio.tail_migrations(&cfg, &self.result.losses[trials], &tail));
+        let shape = migrations.dim();
+        Ok((sums.to_vec().into_pyarray(py), migrations.into_raw_vec_and_offset().0.into_pyarray(py).reshape(shape)?))
     }
 
     #[pyo3(signature = (level, *, progress = false))]
@@ -516,17 +609,54 @@ impl Simulation {
         Ok(Contributions { model: self.model.clone(), result })
     }
 
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (level, *, max_trials = 2_000))]
+    fn factor_contributions<'py>(
+        &self,
+        py: Python<'py>,
+        level: f64,
+        max_trials: usize,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+        check_level("level", level)?;
+        check(max_trials > 0, || "max_trials must be positive".into())?;
+        let result = py.detach(|| self.model.portfolio.factor_contributions(&self.cfg, &self.result, level, max_trials));
+        let shape = result.borrower.dim();
+        let borrower = result.borrower.into_raw_vec_and_offset().0.into_pyarray(py).reshape(shape)?;
+        Ok((borrower, result.baseline.to_vec().into_pyarray(py), result.factor_mean.to_vec().into_pyarray(py)))
+    }
+
+    fn trial_losses<'py>(&self, py: Python<'py>, trials: PyArrayLike1<'_, i64, AllowTypeChange>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let total = self.cfg.num_trials;
+        let index = |&t: &i64| usize::try_from(t).ok().filter(|t| *t < total).ok_or_else(|| PyValueError::new_err(format!("trial {t} is not one of the {total} trials")));
+        let trials = trials.as_array().iter().map(index).collect::<PyResult<Vec<_>>>()?;
+        let losses = py.detach(|| self.model.portfolio.trial_losses(&self.cfg, &trials));
+        let shape = losses.dim();
+        losses.into_raw_vec_and_offset().0.into_pyarray(py).reshape(shape)
+    }
+
     #[pyo3(signature = (level, *, progress = false, callback = None))]
     fn incremental_value_at_risk<'py>(&self, py: Python<'py>, level: f64, progress: bool, callback: Option<Py<PyAny>>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        self.incremental_value_at_risk_with_error(py, level, progress, callback).map(|(values, _)| values)
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (level, *, progress = false, callback = None))]
+    fn incremental_value_at_risk_with_error<'py>(
+        &self,
+        py: Python<'py>,
+        level: f64,
+        progress: bool,
+        callback: Option<Py<PyAny>>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
         check_level("level", level)?;
-        let values = py.detach(|| {
+        let (values, errors) = py.detach(|| {
             let total = self.cfg.num_trials as u64;
             let bar = ProgressBar::start("Incremental VaR", total, progress);
             let counter = bar.progress();
             let cfg = self.cfg.clone().with_progress(counter.clone());
             let (send, receive) = channel();
             std::thread::scope(|s| {
-                s.spawn(move || send.send(self.model.portfolio.incremental_var(&cfg, &self.result, level)));
+                s.spawn(move || send.send(self.model.portfolio.incremental_var_with_error(&cfg, &self.result, level)));
                 // This thread stays responsive to Ctrl-C and the callback
                 loop {
                     match receive.recv_timeout(Duration::from_millis(50)) {
@@ -548,7 +678,7 @@ impl Simulation {
                 }
             })
         })?;
-        Ok(values.to_vec().into_pyarray(py))
+        Ok((values.to_vec().into_pyarray(py), errors.to_vec().into_pyarray(py)))
     }
 
     fn __repr__(&self) -> String {

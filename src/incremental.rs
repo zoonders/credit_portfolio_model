@@ -7,8 +7,11 @@
 //! `L < VaR - (l_max - l_min)` are below it whatever `L_b` is. Only the trials in between, the
 //! band of the borrower, have to be looked at. The [`Recorder`] keeps the rating class of the
 //! borrower in these trials (2 bytes each) while the trials are simulated again.
+//!
+//! For the standard error the quantiles at two more levels close by are needed, which makes the
+//! band a little wider.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use rayon::prelude::*;
@@ -17,8 +20,9 @@ use rayon::prelude::*;
 pub(crate) struct SortedTrials {
     /// Loss by rank
     losses: Vec<f64>,
-    /// Weight by rank and summed weight of all trials from this rank on (only with weights)
-    weights: Option<(Vec<f64>, Vec<f64>)>,
+    /// Weight by rank, and summed weight and squared weight of all trials from this rank on (only
+    /// with weights)
+    weights: Option<(Vec<f64>, Vec<[f64; 2]>)>,
     /// Rank of every trial
     rank: Vec<u32>,
 }
@@ -34,22 +38,23 @@ impl SortedTrials {
         }
         let weights = weights.map(|w| {
             let w: Vec<f64> = order.iter().map(|&t| w[t as usize]).collect();
-            let mut from = vec![0.0; w.len() + 1];
+            let mut from = vec![[0.0; 2]; w.len() + 1];
             for r in (0..w.len()).rev() {
-                from[r] = from[r + 1] + w[r];
+                from[r] = [from[r + 1][0] + w[r], from[r + 1][1] + w[r] * w[r]];
             }
             (w, from)
         });
         Self { losses: order.iter().map(|&t| losses[t as usize]).collect(), weights, rank }
     }
 
-    /// Ranks of the trials that may decide the value at risk without a borrower with the given
-    /// losses per rating class
-    pub fn band(&self, var: f64, borrower: &[f64]) -> Range<usize> {
+    /// Ranks of the trials that may decide a quantile without a borrower with the given losses per
+    /// rating class. The quantiles of the portfolio at the same levels are in `var`.
+    pub fn band(&self, var: RangeInclusive<f64>, borrower: &[f64]) -> Range<usize> {
         let (lo, hi) = borrower.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &l| (lo.min(l), hi.max(l)));
+        let (low, high) = var.into_inner();
         // The margin covers the rounding of `L - L_b`
-        let width = (hi - lo) + 1e-9 * (var.abs() + lo.abs().max(hi.abs()));
-        self.losses.partition_point(|&l| l < var - width)..self.losses.partition_point(|&l| l <= var + width)
+        let width = (hi - lo) + 1e-9 * (low.abs().max(high.abs()) + lo.abs().max(hi.abs()));
+        self.losses.partition_point(|&l| l < low - width)..self.losses.partition_point(|&l| l <= high + width)
     }
 
     fn weight(&self, rank: usize) -> f64 {
@@ -58,37 +63,69 @@ impl SortedTrials {
 
     /// Summed weight of the trials from `rank` on
     fn weight_from(&self, rank: usize) -> f64 {
-        self.weights.as_ref().map_or((self.losses.len() - rank) as f64, |(_, from)| from[rank])
+        self.weights.as_ref().map_or((self.losses.len() - rank) as f64, |(_, from)| from[rank][0])
     }
 
-    /// Value at risk without a borrower, defined like
+    /// Summed squared weight of the trials from `rank` on
+    fn squared_weight_from(&self, rank: usize) -> f64 {
+        self.weights.as_ref().map_or((self.losses.len() - rank) as f64, |(_, from)| from[rank][1])
+    }
+
+    /// Values at risk without a borrower at some levels in descending order, defined like
     /// [`LossDistribution::value_at_risk`](crate::risk_measures::LossDistribution::value_at_risk).
     /// `class` holds the rating class of the borrower in the trials of its band, `borrower` its
     /// loss per rating class.
-    pub fn value_at_risk_without(&self, level: f64, band: Range<usize>, class: &[AtomicU16], borrower: &[f64]) -> f64 {
-        let limit = (1.0 - level) * self.losses.len() as f64 * (1.0 + 1e-12);
+    pub fn value_at_risk_without<const N: usize>(&self, levels: [f64; N], band: Range<usize>, class: &[AtomicU16], borrower: &[f64]) -> [f64; N] {
         // Trials of the same rating class stay sorted, so the classes are merged from the top
         let next = |c: usize, end: usize| class[..end].iter().rposition(|x| x.load(Ordering::Relaxed) as usize == c);
         let mut heads: Vec<(usize, usize)> = (0..borrower.len()).filter_map(|c| next(c, class.len()).map(|i| (c, i))).collect();
         let mut mass = self.weight_from(band.end);
         let mut var = f64::NAN;
-        while !heads.is_empty() {
-            let value = |&(c, i): &(usize, usize)| self.losses[band.start + i] - borrower[c];
-            let k = (0..heads.len()).max_by(|&a, &b| value(&heads[a]).total_cmp(&value(&heads[b]))).expect("Not empty");
-            var = value(&heads[k]);
-            let (c, i) = heads[k];
-            mass += self.weight(band.start + i);
-            if mass > limit {
-                break;
-            }
-            match next(c, i) {
-                Some(i) => heads[k].1 = i,
-                None => {
-                    heads.swap_remove(k);
+        levels.map(|level| {
+            let limit = (1.0 - level) * self.losses.len() as f64 * (1.0 + 1e-12);
+            while mass <= limit && !heads.is_empty() {
+                let value = |&(c, i): &(usize, usize)| self.losses[band.start + i] - borrower[c];
+                let k = (0..heads.len()).max_by(|&a, &b| value(&heads[a]).total_cmp(&value(&heads[b]))).expect("Not empty");
+                var = value(&heads[k]);
+                let (c, i) = heads[k];
+                mass += self.weight(band.start + i);
+                match next(c, i) {
+                    Some(i) => heads[k].1 = i,
+                    None => {
+                        heads.swap_remove(k);
+                    }
                 }
             }
+            var
+        })
+    }
+
+    /// Standard error of `var - without`, the values at risk with and without a borrower, given
+    /// the slopes of both quantile functions. The other arguments are those of
+    /// [`SortedTrials::value_at_risk_without`].
+    ///
+    /// A simulated quantile is off by `(D - \alpha) s` with the share `D` of the trials beyond the
+    /// true one and the slope `s` of the quantile function (Bahadur). So the error is the one of
+    /// the mean of `w_t (s 1{L_t > VaR} - s_b 1{L_t - L_{b,t} > VaR_b})` over all trials.
+    pub fn standard_error(&self, (var, without): (f64, f64), slopes: (f64, f64), band: Range<usize>, class: &[AtomicU16], borrower: &[f64]) -> f64 {
+        let n = self.losses.len() as f64;
+        // The trials above the band are beyond both values
+        let both = slopes.0 - slopes.1;
+        let mut sum = both * self.weight_from(band.end);
+        let mut sum2 = both * both * self.squared_weight_from(band.end);
+        for (rank, c) in band.zip(class) {
+            let loss = self.losses[rank];
+            let (mut x, w) = (0.0, self.weight(rank));
+            if loss > var {
+                x += w * slopes.0;
+            }
+            if loss - borrower[c.load(Ordering::Relaxed) as usize] > without {
+                x -= w * slopes.1;
+            }
+            sum += x;
+            sum2 += x * x;
         }
-        var
+        ((sum2 / n - (sum / n).powi(2)).max(0.0) / n).sqrt()
     }
 }
 
