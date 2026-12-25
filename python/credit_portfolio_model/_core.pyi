@@ -196,6 +196,16 @@ class Simulation:
         Every part takes about as long as simulating its trials.
         """
 
+    def tail_migrations(
+        self, level: float, *, first_trial: int = 0, num_trials: int | None = None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """`tail_losses` and the rating migrations of every borrower in the same trials.
+
+        The migrations have one row per borrower and one column per rating class: the (weighted)
+        number of trials in the tail in which the borrower ends up in the class. Divide the rows by
+        their sum to get the migration probabilities in the tail.
+        """
+
     def es_contributions(self, level: float, *, progress: bool = False) -> Contributions:
         """Contributions of the borrowers to the expected shortfall at `level`.
 

@@ -86,6 +86,32 @@ fn factor_contributions_split_the_systematic_risk() {
 }
 
 #[test]
+fn tail_migrations_explain_the_tail_losses() {
+    let pf = small();
+    for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
+        let mut cfg = SimulationConfig::new(20_300, 500, 1);
+        cfg.shift = shift;
+        let sim = pf.run(&cfg);
+        let tail = sim.distribution().tail_split(0.99);
+        let (losses, migrations) = pf.tail_migrations(&cfg, &sim.losses, &tail);
+        assert_eq!(migrations.dim(), (40, 8));
+        for (b, borrower) in borrowers(&pf).into_iter().enumerate() {
+            let row = migrations.row(b);
+            assert!((row.sum() - 203.0).abs() < 1e-6, "{}", row.sum());
+            assert!(row.iter().all(|x| *x > -1e-9));
+            assert!((row.dot(borrower.losses()) - losses[b]).abs() < 1e-6 * losses[b].abs().max(1e6));
+        }
+        // Nearly all trials: the migration probabilities of the input
+        let all = sim.distribution().tail_split(1e-9);
+        let (_, migrations) = pf.tail_migrations(&cfg, &sim.losses, &all);
+        for (b, borrower) in borrowers(&pf).into_iter().enumerate() {
+            let row = migrations.row(b);
+            assert!(row.iter().zip(borrower.migration_probabilities()).all(|(x, p)| (x / row.sum() - p).abs() < 0.03));
+        }
+    }
+}
+
+#[test]
 fn many_small_borrowers_have_systematic_risk_only() {
     use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
     let mut pf = Portfolio::new(ndarray::array![[1.0]]);

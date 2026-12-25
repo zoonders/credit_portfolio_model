@@ -115,6 +115,8 @@ class Details:
     """Contributions of the risk factors (columns) to the expected shortfall per borrower (rows)"""
     baseline: NDArray[np.float64]
     """Expected loss with average risk factors per borrower"""
+    migrations: NDArray[np.float64]
+    """Probabilities of the rating classes (columns) in the tail per borrower (rows)"""
     worst: NDArray[np.float64]
     """Largest losses of the portfolio, descending"""
     worst_clients: NDArray[np.float64]
@@ -195,6 +197,12 @@ def _histogram(losses: NDArray[np.float64], weights: NDArray[np.float64] | None,
     return (np.histogram(losses, edges, weights=weights)[0] / len(losses)).tolist()
 
 
+def _probabilities(migrations: NDArray[np.float64] | float) -> NDArray[np.float64]:
+    """Migration probabilities from sums over trials"""
+    total = np.sum(migrations, axis=1, keepdims=True)
+    return np.divide(migrations, total, out=np.zeros(np.shape(migrations)), where=total > 0)
+
+
 def _finite(x: float) -> float | None:
     """`x` as a value of json, which has no nan"""
     return float(x) if math.isfinite(x) else None
@@ -240,7 +248,9 @@ class Session:
         self.refined = 0.0
         self._sim: Simulation | None = None
         self._shift: MeanShift | None = None
+        # Sums over the tail per client, see `Simulation.tail_migrations`
         self._tail: NDArray[np.float64] | float = 0.0
+        self._migrations: NDArray[np.float64] | float = 0.0
         self._seconds = 0.0
         self.history: list[Snapshot] = []
         self._edges = np.zeros(0)
@@ -359,14 +369,16 @@ class Session:
             else:
                 sim = self._sim.extend(batch)
             # Every batch uses the value at risk known at the time, `_refine` corrects this
-            tail = self._tail + sim.tail_losses(cfg.level, first_trial=n)
+            tail, migrations = sim.tail_migrations(cfg.level, first_trial=n)
+            tail, migrations = self._tail + tail, self._migrations + migrations
             es, total = sim.expected_shortfall(cfg.level), tail.sum()
             scale = es / total if es > 0 and total > 0 else 1 / ((1 - cfg.level) * sim.num_trials)
             seconds = self._seconds + time.perf_counter() - start
             snapshot = Snapshot.of(sim, cfg.level, seconds, tail * scale)
             edges = bin_edges(float(sim.losses.min()), min(float(sim.losses.max()), 2 * es - snapshot.value_at_risk))
             with self._lock:
-                self._sim, self._tail, self._seconds, self._edges = sim, tail, seconds, edges
+                self._sim, self._tail, self._migrations = sim, tail, migrations
+                self._seconds, self._edges = seconds, edges
                 self.history.append(snapshot)
                 if len(self.history) > MAX_SNAPSHOTS:
                     self.history = self.history[:-1:2] + self.history[-1:]
@@ -405,6 +417,7 @@ class Session:
                 factor_mean=factor_mean,
                 factors=factors,
                 baseline=baseline,
+                migrations=_probabilities(self._migrations),
                 worst=sim.losses[worst],
                 worst_clients=sim.trial_losses(worst),
             )
@@ -432,14 +445,22 @@ class Session:
         self.refined, self.status = 0.0, "refining"
         total = sim.num_trials
         part = math.ceil(total / 50 / CHUNK_SIZE) * CHUNK_SIZE
-        tail = np.zeros(len(self._ids))
+        tail: NDArray[np.float64] | float = 0.0
+        migrations: NDArray[np.float64] | float = 0.0
         for first in range(0, total, part):
             if self._stop.is_set():
                 return False
-            tail += sim.tail_losses(level, first_trial=first, num_trials=min(part, total - first))
+            more = sim.tail_migrations(level, first_trial=first, num_trials=min(part, total - first))
+            tail, migrations = tail + more[0], migrations + more[1]
             self.refined = min(1.0, (first + part) / total)
-        self._tail = tail
-        self._change_last(contributions=tail / ((1 - level) * total), final=True)
+        self._tail, self._migrations = tail, migrations
+        details = self.history[-1].details
+        assert details is not None
+        self._change_last(
+            details=replace(details, migrations=_probabilities(migrations)),
+            contributions=tail / ((1 - level) * total),
+            final=True,
+        )
         return True
 
     # Scenario thread
@@ -690,8 +711,12 @@ class Session:
             "baseline": float(details.baseline[b]) if details else None,
             "specific": float(snapshot.contributions[b] - details.baseline[b] - details.factors[b].sum()) if details else None,
             "ratings": [
-                {"probability": float(p), "loss": float(valuations[data.rating] - v)}
-                for p, v in zip(np.asarray(data.transition_probabilities), valuations)
+                {
+                    "probability": float(p),
+                    "tail_probability": float(details.migrations[b, k]) if details else None,
+                    "loss": float(valuations[data.rating] - v),
+                }
+                for k, (p, v) in enumerate(zip(np.asarray(data.transition_probabilities), valuations))
             ],
             "worst": {"portfolio": details.worst.tolist(), "client": details.worst_clients[:, b].tolist()} if details else None,
         }

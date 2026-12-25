@@ -157,6 +157,9 @@ def test_client_details(sample):
         assert c["baseline"] + sum(f["risk"] for f in c["factors"]) + c["specific"] == pytest.approx(c["contribution"])
         assert sum(r["probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["expected_loss"])
         assert c["ratings"][c["rating"]]["loss"] == 0
+        # The migrations in the tail explain the contribution
+        assert sum(r["tail_probability"] for r in c["ratings"]) == pytest.approx(1)
+        assert sum(r["tail_probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["contribution"])
         assert c["worst"]["portfolio"] == list(worst)
         total += c["worst"]["client"]
     np.testing.assert_allclose(total, worst)

@@ -29,6 +29,7 @@ h1 { font-size: 20px; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
 h2 { font-size: 15px; margin: 0; }
 p { margin: 0; }
 .muted { color: var(--ink-2); }
+.note { color: var(--ink-2); margin-top: 8px; max-width: 110ch; }
 .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
 .spread { justify-content: space-between; align-items: center; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; min-width: 0; }
@@ -60,7 +61,7 @@ progress::-moz-progress-bar { background: var(--series); }
 svg { display: block; width: 100%; overflow: visible; }
 svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .grid { stroke: var(--grid); } .axis { stroke: var(--axis); }
-.bar { fill: var(--series); } .bar.hover { opacity: .75; }
+.bar { fill: var(--series); } .bar.second { fill: var(--series-2); } .bar.hover { opacity: .75; }
 .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .band { fill: var(--series); opacity: .13; }
 .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
@@ -159,14 +160,12 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
               <label class="check"><input type="checkbox" id="log" checked> Logarithmic</label>
             </div>
           </div>
-          <p class="muted" id="histogram-note"></p>
           <div id="histogram"></div>
-          <p class="muted" id="beyond"></p>
+          <p class="note" id="histogram-note"></p>
           <details><summary>Show as table</summary><div class="scroll"><table id="histogram-table"></table></div></details>
         </section>
         <section class="card">
           <h2>Tail at several levels</h2>
-          <p class="muted">The lines are 95% confidence intervals.</p>
           <div class="two" style="align-items:center">
             <div>
               <div class="legend"><span>Value at risk</span><span class="second">Expected shortfall</span></div>
@@ -174,18 +173,21 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
             </div>
             <div class="clients-scroll"><table id="levels-table"></table></div>
           </div>
+          <p class="note">The value at risk is the loss that is exceeded with a probability of 100% minus the level, the expected shortfall the average loss beyond it.
+            A large distance between the two dots of a level means that losses can get much worse than the value at risk.
+            The lines through the dots are 95% confidence intervals: the higher the level, the fewer trials are beyond it and the less certain is the result.</p>
         </section>
         <div class="two">
           <section class="card">
             <h2>Risk by factor</h2>
             <div class="scroll" style="margin-top:8px"><table class="names" id="factors"></table></div>
-            <p class="muted" style="margin-top:8px">The expected shortfall is a baseline, the expected loss with all factors at their average, plus what the factors add in the worst trials,
-              plus losses of single clients and their risk groups that the factors do not explain. Move in the tail: average of the factor in the worst trials, in standard deviations.</p>
+            <p class="note" id="factors-note">The bars show where the expected shortfall comes from. It is a baseline, the expected loss with all factors at their average, plus what the factors add in the worst trials,
+              plus losses of single clients and their risk groups that the factors do not explain. Move in the tail: average of the factor in the worst trials, in standard deviations. A negative risk means that the factor moved against the loss.</p>
           </section>
           <section class="card">
             <h2>Risk by risk group</h2>
             <div class="scroll" style="margin-top:8px"><table class="names" id="groups"></table></div>
-            <p class="muted" id="groups-note" style="margin-top:8px"></p>
+            <p class="note" id="groups-note"></p>
           </section>
         </div>
         <section class="card">
@@ -204,14 +206,13 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
           <input type="search" id="search" maxlength="100" autocomplete="off" spellcheck="false" aria-label="Search all clients" placeholder="Search all clients, e.g. B00*7 or B?1">
           <p class="muted" id="found" role="status"></p>
           <div class="clients-scroll"><table class="clients" id="clients"></table></div>
-          <p class="muted" id="clients-note" style="margin-top:8px"></p>
+          <p class="note" id="clients-note"></p>
         </section>
         <section class="card">
           <h2>Risk against size</h2>
-          <p class="muted">One dot per client, both axes are logarithmic. Clients above the dashed line have more risk than the average for their size.</p>
           <div class="legend"><span>Client</span><span class="second">Most risk beyond the average for its size</span></div>
           <div id="points"></div>
-          <p class="muted" id="points-note"></p>
+          <p class="note" id="points-note"></p>
           <details><summary>Show as table</summary><div class="scroll"><table class="names" id="points-table"></table></div></details>
         </section>
         <section class="card" id="scenario">
@@ -253,14 +254,16 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
                 <div id="comparison-chart"></div>
               </div>
             </div>
-            <p class="muted" id="comparison-note" style="margin-top:8px"></p>
+            <p class="note" id="comparison-note"></p>
           </div>
         </section>
       </div>
       <section class="card">
         <h2>Results by number of trials</h2>
-        <p class="muted">The shaded area is the 95% confidence interval. It narrows as more trials are simulated.</p>
         <div class="three" id="convergence" style="margin-top:12px"></div>
+        <p class="note">The lines show how the results settle while more trials are simulated, the dot is the result shown on this page.
+          The shaded area is the 95% confidence interval, which narrows with the number of trials. If it is still wide, or the line still drifts, simulate more trials.
+          The expected loss can also be computed exactly, which is the dashed line.</p>
         <details><summary>Show as table</summary><div class="scroll"><table id="history-table"></table></div></details>
       </section>
     </div>
@@ -344,8 +347,12 @@ function hover(svg, key, show, leave) {
 
 function drawHistogram(view, stats) {
   const box = $("histogram"), tail = $("part").value === "tail", { edges, mass, beyond, max } = tail ? view.tail : view.histogram;
-  $("histogram-note").textContent = tail ? `Share of the trials per loss interval, from the value at risk ${levelName(view.measures[0].level)} up to the largest loss.`
-    : "Share of the trials per loss interval. Negative losses are gains.";
+  const level = levelName(state.settings.level), rest = percent(1 - state.settings.level);
+  $("histogram-note").textContent = (tail ? `The right end of the loss distribution, from the value at risk ${levelName(view.measures[0].level)} up to the largest loss. `
+    : "Every bar is the share of the trials with a loss in this interval. Negative losses are gains. ")
+    + ($("log").checked ? "On the logarithmic axis every grid line is a multiple of the one below, so that rare large losses stay visible. " : "")
+    + `Only ${rest} of the trials lose more than the value at risk ${level}, and the expected shortfall is their average loss.`
+    + (beyond > 0 ? ` ${percent(beyond)} of the trials are to the right of the chart, up to a loss of ${amount(max)}.` : "");
   const W = Math.max(280, box.clientWidth), H = W > 480 ? 380 : 330, log = $("log").checked, m = { l: log ? 76 : 52, r: 12, t: 62, b: 42 };
   const x0 = edges[0], x1 = edges[edges.length - 1];
   const x = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
@@ -396,7 +403,6 @@ function drawHistogram(view, stats) {
     const above = beyond + mass.slice(i).reduce((a, b) => a + b, 0);
     showTip(e, `Loss ${compact(edges[i])} to ${compact(edges[i + 1])}`, [[percent(mass[i]), "of the trials"], [percent(above), "in this interval or higher"]]);
   }, () => bars.forEach(b => b.classList.remove("hover")));
-  $("beyond").textContent = beyond > 0 ? `${percent(beyond)} of the trials are to the right of the chart, up to a loss of ${amount(max)}.` : "";
   if ($("histogram-table").closest("details").open) {
     table($("histogram-table"), ["Loss from", "to", "Share"], mass.map((p, i) => [full.format(edges[i]), full.format(edges[i + 1]), percent(p)]));
   }
@@ -509,7 +515,7 @@ function drawSources(view, stats) {
   const total = state.portfolio.risk_groups, value = state.portfolio.value;
   drawBars($("groups"), ["Risk group", "", "Risk", "Share of risk", "Share of value", "Clients"],
     view.groups.map(g => [g.id, amount(g.contribution), share(g.contribution), value > 0 ? shareFormat.format(g.value / value) : "", full.format(g.clients)]), view.groups.map(g => g.contribution));
-  $("groups-note").textContent = "Sum of the risk contributions of the clients in the group. A share of risk far above the share of value marks a concentration."
+  $("groups-note").textContent = "The bars show the sum of the risk contributions of the clients in the group, which share a risk driver of their own. A share of risk far above the share of value marks a concentration."
     + (total > view.groups.length ? ` The first ${full.format(view.groups.length)} of ${full.format(total)} groups.` : "");
 }
 
@@ -518,7 +524,10 @@ function drawPoints(view, stats) {
   const all = ids.map((id, i) => ({ id, risk: contribution[i], value: value[i], excess: contribution[i] - value[i] * average }));
   const least = Math.max(...contribution, 0) * 1e-5, shown = all.filter(p => p.risk > least && p.value > 0);
   const missing = state.portfolio.borrowers - shown.length;
-  $("points-note").textContent = missing ? `${full.format(missing)} clients with little or no risk contribution, or without value, are not shown.` : "";
+  $("points-note").textContent = "Every dot is a client: the further to the right, the larger it is, and the higher, the more it contributes to the expected shortfall. "
+    + "The dashed line is the average risk of the portfolio for each size. Clients above it have more risk than their size suggests, those below less. "
+    + "The marked ones exceed the average by the largest amounts. Both axes are logarithmic. Click a dot for the details of the client."
+    + (missing ? ` ${full.format(missing)} clients with little or no risk contribution, or without value, are not shown.` : "");
   if (!shown.length || !(average > 0)) return box.replaceChildren(el("p", { class: "muted" }, "No client has a risk contribution yet."));
   const range = v => { const lo = Math.log10(Math.min(...v)), hi = Math.log10(Math.max(...v)), pad = (hi - lo) * 0.04 || 0.2; return [lo - pad, hi + pad]; };
   const [x0, x1] = range(shown.map(p => p.value)), [y0, y1] = range(shown.map(p => p.risk));
@@ -583,17 +592,61 @@ function drawClient(c) {
     fact("Systematic risk", percent(c.r2), "of its asset value (r2)"),
     fact("Rating", String(c.rating), `of 0 to ${last}, ${last} is default`),
     fact("Risk group", c.risk_group, c.group_clients > 1 ? `${full.format(c.group_clients)} clients` : "no other clients"));
-  const drivers = el("table"), ratings = el("table");
-  table(drivers, ["Source", "Weight", "Risk contribution"], [["Baseline", "", risk(c.baseline)], ...c.factors.map(f => [`Factor ${f.factor}`, compact(f.weight), risk(f.risk)]),
-    ["Client itself and its group", "", risk(c.specific)]]);
-  table(ratings, ["New rating", "Probability", "Loss"], c.ratings.map((r, i) => [`${i}${i === c.rating ? " (now)" : i === last ? " (default)" : ""}`, percent(r.probability), amount(r.loss)]));
-  const chart = el("div"), size = percent => () => { changes.set(c.id, percent); client = null; dialog.close(); draw(); $("scenario").scrollIntoView({ behavior: "smooth" }); };
+  const drivers = el("table"), ratings = el("table"), rest = percent(1 - state.settings.level);
+  table(drivers, ["Source", "Weight", "Risk"], [["Baseline", "", risk(c.baseline)], ...c.factors.map(f => [`Factor ${f.factor}`, compact(f.weight), risk(f.risk)]),
+    ["Client and its group", "", risk(c.specific)]]);
+  const known = c.ratings[0].tail_probability !== null, note = text => el("p", { class: "note" }, text);
+  table(ratings, ["New rating", "Probability", "In the tail", "Loss", "Tail × loss"], c.ratings.map((r, i) => [ratingName(c, i), percent(r.probability), ...(known ? [percent(r.tail_probability)] : [""]), amount(r.loss), known ? amount(r.tail_probability * r.loss || 0) : ""]));
+  const [now, bad] = [c.ratings[last].probability, c.ratings[last].tail_probability], times = bad / now;
+  const migrationNote = `Blue: probability of each rating at the end of the period, over all trials. Orange: the same in the tail, the worst ${rest} of the trials for the portfolio, which the expected shortfall is the average of. `
+    + "If bad ratings are much more likely in the tail, the client tends to get into trouble together with the rest of the portfolio."
+    + (now > 0 && bad > 0 ? ` Its default probability is ${percent(bad)} in the tail instead of ${percent(now)}, ${times >= 1 ? `${compact(Number(times.toPrecision(2)))} times as high` : "which is lower"}.` : "")
+    + " In the table, the loss of each rating times its probability in the tail adds up to the risk contribution."
+    + (state.view.details_trials !== state.view.trials ? ` Here after ${full.format(state.view.details_trials)} trials, so the sum differs a little.` : state.view.final ? "" : " These are preliminary estimates.");
+  const migrations = el("div"), chart = el("div"), size = percent => () => { changes.set(c.id, percent); client = null; dialog.close(); draw(); $("scenario").scrollIntoView({ behavior: "smooth" }); };
   const remove = el("button", { type: "button" }, "What if it is removed"), halve = el("button", { type: "button" }, "What if it is half as large");
   remove.onclick = size(0); halve.onclick = size(50);
-  $("client-body").replaceChildren(facts, el("div", { class: "two" }, el("section", {}, el("h3", {}, "Where its risk comes from"), drivers), el("section", {}, el("h3", {}, "Possible new ratings"), ratings)),
-    el("h3", { style: "margin-top:16px" }, c.worst ? `Its loss in the ${c.worst.client.length} worst trials for the portfolio` : ""), chart, el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
+  $("client-body").replaceChildren(facts, ...(known ? [
+      el("h3", {}, "Rating migrations, normally and in the tail"), el("div", { class: "legend" }, el("span", {}, "All trials"), el("span", { class: "second" }, `Tail (worst ${rest})`)), migrations] : [el("h3", {}, "Rating migrations")]),
+    el("div", { class: "scroll" }, ratings), ...(known ? [note(migrationNote)] : []),
+    el("h3", { style: "margin-top:20px" }, "Where its risk comes from"), el("div", { class: "scroll" }, drivers),
+    note("The baseline is the expected loss of the client if all risk factors are at their average. The factors add what their moves in the tail cost, negative values lower the loss. "
+      + "The rest is due to the client itself and its risk group. All rows add up to the risk contribution."),
+    ...(c.worst ? [el("h3", { style: "margin-top:20px" }, `Its loss in the ${c.worst.client.length} worst trials for the portfolio`), chart,
+      note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the client takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []), el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
   if (!dialog.open) dialog.showModal();
+  if (known) drawMigrations(migrations, c);
   if (c.worst) drawWorst(chart, c.worst);
+}
+
+const ratingName = (c, i) => `${i}${i === c.rating ? " (now)" : i === c.ratings.length - 1 ? " (default)" : ""}`;
+
+/** Probability of every new rating, over all trials and in the tail */
+function drawMigrations(box, c) {
+  const W = Math.max(260, box.clientWidth), H = 230, m = { l: 52, r: 8, t: 10, b: 42 }, n = c.ratings.length;
+  const top = Math.max(...c.ratings.flatMap(r => [r.probability, r.tail_probability])) * 1.05 || 1;
+  const step = (W - m.l - m.r) / n, y = p => H - m.b - p / top * (H - m.t - m.b), w = Math.max(1, Math.min(24, step * 0.36));
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Probability of the new ratings, over all trials and in the tail" });
+  for (const t of ticks(0, top, 4)) svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }), el("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, percent(t)));
+  const bars = c.ratings.map((r, i) => {
+    const center = m.l + step * (i + 0.5);
+    svg.append(el("text", { x: center, y: H - m.b + 18, "text-anchor": "middle" }, step > 74 ? ratingName(c, i) : String(i)));
+    return [["bar", r.probability, center - w - 1], ["bar second", r.tail_probability, center + 1]].map(([name, p, x]) => {
+      const h = H - m.b - y(p), q = Math.min(4, w / 2, h);
+      const bar = el("path", { class: name, d: h > 0 ? `M${x},${H - m.b}v${q - h}q0,${-q} ${q},${-q}h${w - 2 * q}q${q},0 ${q},${q}v${h - q}z` : "" });
+      svg.append(bar);
+      return bar;
+    });
+  });
+  base(svg, W, H, m, "New rating");
+  box.replaceChildren(svg);
+  const mark = k => bars.forEach((pair, i) => pair.forEach(b => b.classList.toggle("hover", i === k)));
+  hover(svg, "migrations", e => {
+    const r = svg.getBoundingClientRect(), i = Math.floor(((e.clientX - r.left) * W / r.width - m.l) / step);
+    mark(i);
+    if (i < 0 || i >= n) return hideTip();
+    showTip(e, `Rating ${ratingName(c, i)}`, [[percent(c.ratings[i].probability), "over all trials"], [percent(c.ratings[i].tail_probability), "in the tail"], [amount(c.ratings[i].loss), "loss"]]);
+  }, () => mark(-1));
 }
 
 function drawWorst(box, { portfolio, client }) {
@@ -667,7 +720,7 @@ function drawComparison() {
     return [title, amount(before[k]), amount(after[k]), `${signed(change)}${before[k] > 0 ? ` (${change < 0 ? "−" : "+"}${percent(Math.abs(change / before[k]))})` : ""}`,
       k in errors ? (errors[k] === null ? "too few trials" : rough(Z95 * errors[k])) : ""];
   }));
-  $("comparison-note").textContent = "Both use the same random numbers, so the change is more certain than each of the results."
+  $("comparison-note").textContent = "The chart shows the share of the trials per loss interval, now and in the scenario, on a logarithmic axis. If the line is further to the right, large losses are more likely. Both use the same random numbers, so the change is more certain than each of the results."
     + (s.changes.shock ? " A shock moves the average of the factor and keeps its randomness." : "")
     + (s.changes.downgrade ? " Downgraded clients get the average transition probabilities of the clients in the worse class. Losses count from today's value." : "");
 
@@ -875,9 +928,10 @@ const fileName = suffix => `${state.portfolio.name.replace(/[^\p{L}\p{N}]+/gu, "
 /** The page as it is now, without everything that needs the server */
 function report() {
   const page = document.documentElement.cloneNode(true), get = id => page.querySelector(`#${id}`), s = state.settings;
-  get("histogram-note").closest(".card").querySelector(".row .row").remove();
+  get("histogram").closest(".card").querySelector(".row .row").remove();
   get("rank").closest(".row").replaceWith(el("span", { class: "muted" }, `Ranked by ${$("rank").selectedOptions[0].text.replace(/^[A-Z](?=[a-z])/, c => c.toLowerCase())}`));
   if ($("search").value.trim()) get("found").textContent = `Search for "${$("search").value.trim()}": ${$("found").textContent}`;
+  get("points-note").textContent = $("points-note").textContent.replace(" Click a dot for the details of the client.", "");
   if (state.scenario) get("scenario-form").remove(); else get("scenario").remove();
   [...get("groups").tBodies[0].rows].slice(15).forEach(tr => tr.remove());
   get("groups-note").textContent = $("groups-note").textContent.replace(/The first \S+ of/, "The first 15 of");

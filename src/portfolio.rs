@@ -187,10 +187,16 @@ struct Padded {
 }
 
 impl Padded {
+    /// Number of thresholds per profile, rounded up to a multiple of 4 for a remainder-free SIMD
+    /// loop
+    fn width(fl: &FlatBorrowers) -> usize {
+        let pr = &fl.profiles;
+        (0..pr.len()).map(|p| pr.get(p).len()).max().unwrap_or(0).next_multiple_of(4)
+    }
+
     fn new(fl: &FlatBorrowers) -> Self {
         let pr = &fl.profiles;
-        // Rounded up to a multiple of 4 for a remainder-free SIMD loop
-        let w = (0..pr.len()).map(|p| pr.get(p).len()).max().unwrap_or(0).next_multiple_of(4);
+        let w = Self::width(fl);
         let mut thresholds = vec![f64::INFINITY; pr.len() * w];
         for p in 0..pr.len() {
             let c = pr.get(p);
@@ -460,6 +466,16 @@ enum Count<'a> {
     One(usize),
 }
 
+/// What to keep of the rating migrations in a batch
+enum Observe<'a> {
+    Nothing,
+    /// The rating classes in the bands of the borrowers, given with the ranks of the trials
+    Classes(&'a Recorder<'a>, &'a [u32]),
+    /// Summed weights of the trials by rating class, `w + 1` values per borrower with the number of
+    /// padded thresholds `w`
+    Migrations(&'a mut [f64]),
+}
+
 /// Everything a simulation needs besides the portfolio, built once per call
 struct Plan {
     sys: Systematic,
@@ -483,7 +499,7 @@ crate::simd::multiversion! {
         loss: &mut [f64],
         out: &mut [f64],
         el: &mut [f64],
-        record: Option<(&Recorder, &[u32])>,
+        observe: Observe,
     ) => idiosyncratic_body
 }
 
@@ -501,10 +517,15 @@ fn idiosyncratic_body(
     loss: &mut [f64],
     out: &mut [f64],
     el: &mut [f64],
-    record: Option<(&Recorder, &[u32])>,
+    mut observe: Observe,
 ) {
     let t_len = out.len();
     let w = pad.w;
+    // The trials with a weight, usually a small part of them
+    let counted: Vec<(usize, f64)> = match observe {
+        Observe::Migrations(_) => acc.iter().copied().enumerate().filter(|(_, a)| *a != 0.0).collect(),
+        _ => Vec::new(),
+    };
     assert!(acc.len() == t_len && e1.len() == t_len && e2.len() == t_len && z.len() == t_len && loss.len() == t_len);
     out.fill(0.0);
     for gs in fl.group_start.windows(2) {
@@ -540,8 +561,15 @@ fn idiosyncratic_body(
             for (o, l) in out.iter_mut().zip(&*loss) {
                 *o += l;
             }
-            if let Some((recorder, ranks)) = record {
-                recorder.record(b, ranks, z, c);
+            match &mut observe {
+                Observe::Nothing => (),
+                Observe::Classes(recorder, ranks) => recorder.record(b, ranks, z, c),
+                Observe::Migrations(sums) => {
+                    let sums = &mut sums[b * (w + 1)..][..w + 1];
+                    for &(t, a) in &counted {
+                        sums[c.iter().map(|&c| usize::from(c < z[t])).sum::<usize>()] += a;
+                    }
+                }
             }
             // Eight partial sums, so that the sum vectorizes
             let mut part = [0.0; 8];
@@ -669,7 +697,7 @@ impl Portfolio {
     ///
     /// The trial weight is the likelihood ratio of the importance sampling `shift` (`1` without),
     /// written to `weights` if given. `count` restricts the trials that are added to `el`. `normals` receives the (shifted) iid systematic normals, trial-major.
-    /// `record` keeps rating classes, given with the ranks of the trials.
+    /// `observe` keeps the rating migrations.
     #[allow(clippy::too_many_arguments)]
     fn simulate_batch(
         &self,
@@ -684,7 +712,7 @@ impl Portfolio {
         normals: Option<&mut [f64]>,
         count: Count,
         offset: usize,
-        record: Option<(&Recorder, &[u32])>,
+        observe: Observe,
     ) {
         let fl = &self.flat;
         let (k, u, t_len) = (self.risk_factors, fl.num_combos(), out.len());
@@ -759,7 +787,7 @@ impl Portfolio {
         }
 
         // Idiosyncratic part and migrations
-        idiosyncratic(fl, &plan.pad, &s.y[..u * t_len], &s.acc[..t_len], rng_idio, &mut s.e1[..t_len], &mut s.e2[..t_len], &mut s.z[..t_len], &mut s.loss[..t_len], out, el, record);
+        idiosyncratic(fl, &plan.pad, &s.y[..u * t_len], &s.acc[..t_len], rng_idio, &mut s.e1[..t_len], &mut s.e2[..t_len], &mut s.z[..t_len], &mut s.loss[..t_len], out, el, observe);
         if let Count::Tail(previous, _) = count {
             debug_assert!(out.iter().zip(previous).all(|(a, b)| a.to_bits() == b.to_bits()), "Repeated run must reproduce the trials");
         }
@@ -792,7 +820,7 @@ impl Portfolio {
         let mut s = self.scratch(1);
         let mut out = Array1::zeros(self.num_borrower);
         let mut rng_idio = NormalRng::from_rng(rng_idio);
-        self.simulate_batch(&self.plan(None), None, rng_sys, &mut rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, Count::All, 0, None);
+        self.simulate_batch(&self.plan(None), None, rng_sys, &mut rng_idio, &mut s, &mut [0.0], out.as_slice_mut().unwrap(), None, None, Count::All, 0, Observe::Nothing);
         out
     }
 
@@ -813,7 +841,7 @@ impl Portfolio {
 
     /// Simulate the trials of `cfg`, with importance sampling if `cfg.shift` is set
     pub fn run(&self, cfg: &SimulationConfig) -> Simulation {
-        let (losses, weights, el, _) = self.run_inner(cfg, None, false, None);
+        let (losses, weights, el, _) = self.run_inner(cfg, None, false, None, None);
         let mut expected_loss = Array1::from(el);
         expected_loss /= cfg.num_trials.max(1) as f64;
         Simulation { losses, weights, expected_loss }
@@ -843,8 +871,30 @@ impl Portfolio {
     /// The tail can come from a longer run that `cfg` is only a part of, so the contributions of
     /// a run can be summed up piece by piece.
     pub fn tail_losses(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit) -> Array1<f64> {
-        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false, None);
+        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false, None, None);
         Array1::from(el)
+    }
+
+    /// [`Portfolio::tail_losses`], and the rating migrations of every borrower in the tail: the
+    /// sum of `w_t c_t` over the trials in which it ends up in each rating class. One row per
+    /// borrower, one column per class. Every row adds up to the same total, so divided by it they
+    /// are the migration probabilities in the tail, and with the losses per class as weights the
+    /// rows add up to the losses in the tail.
+    pub fn tail_migrations(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit) -> (Array1<f64>, Array2<f64>) {
+        let width = Padded::width(&self.flat) + 1;
+        let sums = Mutex::new(vec![0.0; self.num_borrower * width]);
+        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false, None, Some(&sums));
+        let sums = sums.into_inner().unwrap();
+        let fl = &self.flat;
+        let classes = |b: usize| fl.loss_start[b + 1] - fl.loss_start[b];
+        let mut out = Array2::zeros((self.num_borrower, (0..self.num_borrower).map(classes).max().unwrap_or(0)));
+        for (b, sums) in sums.chunks(width).enumerate() {
+            // The other classes are padding
+            for c in 0..classes(b) {
+                out[[b, c]] = sums[c];
+            }
+        }
+        (Array1::from(el), out)
     }
 
     /// Incremental value at risk of every borrower in portfolio order: the value at risk of the
@@ -888,7 +938,7 @@ impl Portfolio {
             });
             let last = first + count.count().max(1);
             let recorder = Recorder::new(&trials, first, &bands[first..last]);
-            self.run_inner(cfg, None, false, Some(&recorder));
+            self.run_inner(cfg, None, false, Some(&recorder), None);
             out.par_extend((first..last).into_par_iter().map(|b| {
                 let [b_high, without, b_low] = trials.value_at_risk_without([high, level, low], bands[b].clone(), recorder.class(b), losses(b));
                 let slopes = ((var_high - var_low) / (high - low), (b_high - b_low) / (high - low));
@@ -1018,7 +1068,7 @@ impl Portfolio {
                     let before = (rng_sys.clone(), rng_idio.clone());
                     let mut run = |count, (rng_sys, rng_idio): (&mut SimRng, &mut NormalRng)| {
                         let mut row = vec![0.0; self.num_borrower];
-                        self.simulate_batch(&plan, cfg.shift.as_ref(), rng_sys, rng_idio, &mut s, &mut losses[..end - start], &mut row, None, None, count, start, None);
+                        self.simulate_batch(&plan, cfg.shift.as_ref(), rng_sys, rng_idio, &mut s, &mut losses[..end - start], &mut row, None, None, count, start, Observe::Nothing);
                         row
                     };
                     // Every wanted trial repeats its batch, the last one moves on to the next batch
@@ -1058,7 +1108,7 @@ impl Portfolio {
             let seed = cal.seed.wrapping_add((it as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
             let mut cfg = SimulationConfig::new(cal.pilot_trials, chunk_size, seed).with_shift(shift.clone());
             cfg.progress = cal.progress.clone();
-            let (losses, weights, _, normals) = self.run_inner(&cfg, None, true, None);
+            let (losses, weights, _, normals) = self.run_inner(&cfg, None, true, None, None);
             let (weights, normals) = (weights.unwrap(), normals.unwrap());
             let target = LossDistribution::new(&losses, Some(&weights)).value_at_risk(cal.level);
             let raw = LossDistribution::new(&losses, None).value_at_risk(1.0 - cal.rare_fraction);
@@ -1085,9 +1135,10 @@ impl Portfolio {
     }
 
     /// Simulate all chunks of `cfg` in parallel. Returns the losses, the likelihood ratios (with
-    /// a shift), the per-borrower sums and, if `want_normals`, the iid systematic normals.
+    /// a shift), the per-borrower sums and, if `want_normals`, the iid systematic normals. The
+    /// sums of [`Observe::Migrations`] are added to `migrations`.
     #[allow(clippy::type_complexity)]
-    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool, record: Option<&Recorder>) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
+    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool, record: Option<&Recorder>, migrations: Option<&Mutex<Vec<f64>>>) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
         let num_trials = cfg.num_trials;
         let chunk_size = cfg.chunk_size.max(1);
         let k = self.risk_factors;
@@ -1130,6 +1181,7 @@ impl Portfolio {
             let ChunkOut { losses, mut weights, mut normals, previous } = job;
             let mut s = self.scratch(batch);
             let mut loc_borr = vec![0_f64; self.num_borrower];
+            let mut loc_migrations = migrations.map(|_| vec![0_f64; self.num_borrower * (plan.pad.w + 1)]);
             let len = losses.len();
             let mut start = 0;
             while start < len && !cfg.progress.as_ref().is_some_and(Progress::is_cancelled) {
@@ -1146,7 +1198,11 @@ impl Portfolio {
                     normals.as_deref_mut().map(|n| &mut n[start * k..end * k]),
                     tail.map_or(Count::All, |(_, split)| Count::Tail(&previous.unwrap()[start..end], split)),
                     start,
-                    record.map(|r| (r, r.ranks(chunk * chunk_size + start..chunk * chunk_size + end))),
+                    match (record, &mut loc_migrations) {
+                        (Some(r), _) => Observe::Classes(r, r.ranks(chunk * chunk_size + start..chunk * chunk_size + end)),
+                        (None, Some(sums)) => Observe::Migrations(sums),
+                        (None, None) => Observe::Nothing,
+                    },
                 );
                 if let Some(p) = &cfg.progress {
                     p.add(end - start);
@@ -1155,6 +1211,10 @@ impl Portfolio {
             }
             let mut share = out_borr.lock().unwrap();
             share.iter_mut().zip(&loc_borr).for_each(|(a, b)| *a += b);
+            drop(share);
+            if let (Some(total), Some(sums)) = (migrations, loc_migrations) {
+                total.lock().unwrap().iter_mut().zip(&sums).for_each(|(a, b)| *a += b);
+            }
         });
 
         (out, weights, out_borr.into_inner().unwrap(), normals)
