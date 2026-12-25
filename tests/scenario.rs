@@ -112,6 +112,35 @@ fn tail_migrations_explain_the_tail_losses() {
 }
 
 #[test]
+fn asset_correlation_matches_simulated_ratings() {
+    use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
+    // With the threshold at 0, both are below it with probability `1/4 + asin(r) / (2 pi)`
+    let mut pf = Portfolio::new(ndarray::array![[1.0, 0.4], [0.4, 2.0]]);
+    let data = [(0, vec![1.0, 0.0], 0.5, 0.6), (0, vec![0.3, 0.9], 0.3, 0.4), (1, vec![-0.5, 0.2], 0.7, 0.5), (1, vec![0.2, 1.0], 0.2, 0.9)];
+    for group in 0..2 {
+        let mut rg = RiskGroup::new();
+        for (_, weights, rho, eps) in data.iter().filter(|d| d.0 == group) {
+            let mut b = Borrower::new(weights.clone(), 0, *rho, *eps, vec![0.5, 0.5]);
+            b.add_exposure(Exposure::new(vec![1.0, 0.0]));
+            rg.add_borrower(b);
+        }
+        pf.add_risk_group(rg);
+    }
+    let n = 100_000;
+    let losses = pf.trial_losses(&SimulationConfig::new(n, 1_000, 1), &(0..n).collect::<Vec<_>>());
+    for a in 0..4 {
+        let correlation = pf.asset_correlation(a);
+        assert_eq!(correlation[a], 1.0);
+        for b in (0..4).filter(|b| *b != a) {
+            let both = losses.rows().into_iter().filter(|l| l[a] == 0.0 && l[b] == 0.0).count() as f64 / n as f64;
+            let simulated = (2.0 * std::f64::consts::PI * (both - 0.25)).sin();
+            assert!((simulated - correlation[b]).abs() < 0.02, "{a} {b}: {simulated} instead of {}", correlation[b]);
+            assert!((pf.asset_correlation(b)[a] - correlation[b]).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn many_small_borrowers_have_systematic_risk_only() {
     use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
     let mut pf = Portfolio::new(ndarray::array![[1.0]]);

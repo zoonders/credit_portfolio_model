@@ -162,6 +162,12 @@ def test_client_details(sample):
         assert sum(r["tail_probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["contribution"])
         assert c["worst"]["portfolio"] == list(worst)
         total += c["worst"]["client"]
+        members = {x for x, g in zip(sample.borrower_ids, sample.borrower_risk_group) if g == c["risk_group"]}
+        assert {m["id"] for m in c["members"]} == members - {name}
+        correlation = sample.asset_correlation(name)
+        order = [i for i in np.argsort(-correlation, kind="stable") if i != b][: dashboard.MAX_RELATED]
+        assert [r["id"] for r in c["related"]] == [sample.borrower_ids[i] for i in order]
+        assert [r["correlation"] for r in c["related"]] == list(correlation[order])
     np.testing.assert_allclose(total, worst)
     assert session.state(client="nobody")["view"]["client"] is None
 

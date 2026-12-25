@@ -72,6 +72,10 @@ WORST_TRIALS = 30
 """Trials with the largest losses that are shown per client"""
 MAX_GROUPS = 50
 """Most risk groups listed"""
+MAX_RELATED = 10
+"""Clients with the highest correlation listed per client"""
+MAX_MEMBERS = 50
+"""Most other clients of its risk group listed per client"""
 MAX_POINTS = 3_000
 """Most clients in the chart of risk against size"""
 
@@ -695,8 +699,29 @@ class Session:
         exposures = np.asarray(data.valuations, dtype=np.float64)
         valuations = exposures.sum(axis=0)
         details = snapshot.details
+        correlation = self.portfolio.asset_correlation(client)
+        others = np.arange(len(self._ids)) != b
+        members = np.flatnonzero(others & (self._group == self._group[b]))
+        members = members[np.argsort(-snapshot.contributions[members], kind="stable")]
+        related = np.flatnonzero(others)
+        related = related[np.argsort(-correlation[related], kind="stable")]
+
+        def listed(clients: NDArray[np.intp]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": self._ids[i],
+                    "risk_group": str(self._groups[self._group[i]]),
+                    "correlation": float(correlation[i]),
+                    "contribution": float(snapshot.contributions[i]),
+                    "value": float(self._value[i]),
+                }
+                for i in clients.tolist()
+            ]
+
         return {
             "id": client,
+            "members": listed(members[:MAX_MEMBERS]),
+            "related": listed(related[:MAX_RELATED]),
             "risk_group": data.risk_group,
             "group_clients": int(np.count_nonzero(self._group == self._group[b])),
             "position": 1 + int(np.count_nonzero(snapshot.contributions > snapshot.contributions[b])),

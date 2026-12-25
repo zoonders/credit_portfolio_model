@@ -641,6 +641,30 @@ impl Portfolio {
         self.risk_group.iter().map(|rg| rg.iter_borrower().map(|borr| borr.expected_loss()).sum::<f64>()).sum()
     }
 
+    /// Correlation of the asset value of borrower `index` (in portfolio order) with those of all
+    /// borrowers, which is `1` for the borrower itself.
+    ///
+    /// With the systematic factors `y` of two borrowers it is `\sqrt{\rho_a \rho_b} Corr(y_a, y_b)`,
+    /// `Corr(y_a, y_b) = \phi_a^T\Sigma\phi_b / (N_a N_b)`. For borrowers of the same risk group,
+    /// `\sqrt{(1-\rho_a)(1-\rho_b)\epsilon_a\epsilon_b}` is added for their common variable.
+    pub fn asset_correlation(&self, index: usize) -> Array1<f64> {
+        let groups = self.risk_group.iter().enumerate();
+        let all: Vec<_> = groups.flat_map(|(g, rg)| rg.iter_borrower().map(move |b| (g, b))).collect();
+        let (group, a) = all[index];
+        let covariance = self.cov.dot(a.risk_factor_weights()) / a.norm();
+        all.iter()
+            .enumerate()
+            .map(|(i, &(g, b))| {
+                if i == index {
+                    return 1.0;
+                }
+                let factors = b.risk_factor_weights().dot(&covariance) / b.norm();
+                let common = if g == group { ((1.0 - a.rho()) * (1.0 - b.rho()) * a.eps() * b.eps()).sqrt() } else { 0.0 };
+                (a.rho() * b.rho()).sqrt() * factors + common
+            })
+            .collect()
+    }
+
     /// Choose the cheaper way to compute the systematic factors. `force_dense` is only used by
     /// tests to compare both ways.
     fn systematic(&self, force_dense: Option<bool>) -> Systematic {

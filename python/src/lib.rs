@@ -310,6 +310,11 @@ impl Portfolio {
         py.import("credit_portfolio_model")?.getattr("Borrower")?.call((), Some(&kwargs))
     }
 
+    fn asset_correlation<'py>(&self, py: Python<'py>, id: &str) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let index = self.index(id)?;
+        Ok(py.detach(|| self.0.portfolio.asset_correlation(index)).to_vec().into_pyarray(py))
+    }
+
     #[pyo3(signature = (*, scale = None, factor_shift = None, downgrade = 0))]
     fn scenario(
         &self,

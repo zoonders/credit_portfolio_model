@@ -68,6 +68,12 @@ class Portfolio:
     def borrower(self, id: str) -> Borrower:
         """All input data of one borrower."""
 
+    def asset_correlation(self, id: str) -> NDArray[np.float64]:
+        """Correlation of the asset value of a borrower with those of all borrowers.
+
+        It follows from `r2`, `eps`, the risk factors and the risk groups, without simulation.
+        """
+
     def scenario(
         self,
         *,

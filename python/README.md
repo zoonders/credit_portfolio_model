@@ -145,7 +145,9 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
   clients that make up much of the risk
 * Click a client to see its rating, factors, possible losses and its losses in the 30 worst trials. Its migration
   probabilities are shown over all trials and in the tail, the trials behind the expected shortfall. The latter times the
-  loss in every rating add up to its risk contribution
+  loss in every rating add up to its risk contribution. Below are links to the other clients of its risk group and to
+  those with the highest correlation of the asset values, which follows from `r2`, `eps`, the risk factors and the risk
+  groups without simulation
 * "Risk against size" compares the risk contribution of the clients with their current value. The dashed line is the
   average of the portfolio, the marked clients exceed it by the largest amounts
 * "What if" simulates the same trials with removed or resized clients or under stress, and compares the results:

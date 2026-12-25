@@ -581,6 +581,7 @@ function drawPoints(view, stats) {
 function drawClient(c) {
   const dialog = $("client");
   if (!client || !c) { if (dialog.open) dialog.close(); return; }
+  const moved = $("client-name").textContent !== c.id;
   $("client-name").textContent = c.id;
   const fact = (name, value, note = "") => el("div", {}, el("span", { class: "muted" }, name), el("b", {}, value), el("span", { class: "muted" }, note));
   const last = c.ratings.length - 1, risk = x => x === null ? "" : amount(x), stats = state.history.find(s => s.trials === state.view.trials);
@@ -596,13 +597,20 @@ function drawClient(c) {
   table(drivers, ["Source", "Weight", "Risk"], [["Baseline", "", risk(c.baseline)], ...c.factors.map(f => [`Factor ${f.factor}`, compact(f.weight), risk(f.risk)]),
     ["Client and its group", "", risk(c.specific)]]);
   const known = c.ratings[0].tail_probability !== null, note = text => el("p", { class: "note" }, text);
-  table(ratings, ["New rating", "Probability", "In the tail", "Loss", "Tail × loss"], c.ratings.map((r, i) => [ratingName(c, i), percent(r.probability), ...(known ? [percent(r.tail_probability)] : [""]), amount(r.loss), known ? amount(r.tail_probability * r.loss || 0) : ""]));
+  table(ratings, ["New rating", "Probability", "In the tail", "Loss", "Risk contribution"], c.ratings.map((r, i) => [ratingName(c, i), percent(r.probability), ...(known ? [percent(r.tail_probability)] : [""]), amount(r.loss), known ? amount(r.tail_probability * r.loss || 0) : ""]));
   const [now, bad] = [c.ratings[last].probability, c.ratings[last].tail_probability], times = bad / now;
   const migrationNote = `Blue: probability of each rating at the end of the period, over all trials. Orange: the same in the tail, the worst ${rest} of the trials for the portfolio, which the expected shortfall is the average of. `
     + "If bad ratings are much more likely in the tail, the client tends to get into trouble together with the rest of the portfolio."
     + (now > 0 && bad > 0 ? ` Its default probability is ${percent(bad)} in the tail instead of ${percent(now)}, ${times >= 1 ? `${compact(Number(times.toPrecision(2)))} times as high` : "which is lower"}.` : "")
-    + " In the table, the loss of each rating times its probability in the tail adds up to the risk contribution."
+    + " In the table, the risk contribution of each rating is its loss times its probability in the tail. They add up to the risk contribution of the client."
     + (state.view.details_trials !== state.view.trials ? ` Here after ${full.format(state.view.details_trials)} trials, so the sum differs a little.` : state.view.final ? "" : " These are preliminary estimates.");
+  const clients = (rows, group) => {
+    const t = el("table", { class: "names" });
+    table(t, ["Client", ...(group ? ["Risk group"] : []), "Correlation", "Risk contribution", "Current value"],
+      rows.map(r => [nameLink(r.id), ...(group ? [r.risk_group === c.risk_group ? `${r.risk_group} (same)` : r.risk_group] : []), shareFormat.format(r.correlation), amount(r.contribution), amount(r.value)]));
+    return el("div", { class: "scroll", style: group ? "max-height:none" : "" }, t);
+  };
+  const others = c.group_clients - 1;
   const migrations = el("div"), chart = el("div"), size = percent => () => { changes.set(c.id, percent); client = null; dialog.close(); draw(); $("scenario").scrollIntoView({ behavior: "smooth" }); };
   const remove = el("button", { type: "button" }, "What if it is removed"), halve = el("button", { type: "button" }, "What if it is half as large");
   remove.onclick = size(0); halve.onclick = size(50);
@@ -612,9 +620,16 @@ function drawClient(c) {
     el("h3", { style: "margin-top:20px" }, "Where its risk comes from"), el("div", { class: "scroll" }, drivers),
     note("The baseline is the expected loss of the client if all risk factors are at their average. The factors add what their moves in the tail cost, negative values lower the loss. "
       + "The rest is due to the client itself and its risk group. All rows add up to the risk contribution."),
+    el("h3", { style: "margin-top:20px" }, `Other clients of risk group ${c.risk_group}`), ...(others ? [clients(c.members, false),
+      note(`They share a risk driver with this client in addition to the risk factors.${others > c.members.length ? ` The ${full.format(c.members.length)} of ${full.format(others)} with the largest risk contribution.` : ""} Click a client to see its details.`)]
+      : [note("There are none.")]),
+    ...(c.related.length ? [el("h3", { style: "margin-top:20px" }, "Clients with the highest correlation"), clients(c.related, true),
+      note("Correlation of the asset values, which decide about the ratings. It is computed from the model, without simulation: from the shares of systematic risk (r2), the risk factors and their correlations, "
+        + "and within a risk group also from the common risk driver (eps). The correlation of losses or defaults is usually lower.")] : []),
     ...(c.worst ? [el("h3", { style: "margin-top:20px" }, `Its loss in the ${c.worst.client.length} worst trials for the portfolio`), chart,
       note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the client takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []), el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
   if (!dialog.open) dialog.showModal();
+  if (moved) dialog.scrollTop = 0;
   if (known) drawMigrations(migrations, c);
   if (c.worst) drawWorst(chart, c.worst);
 }
