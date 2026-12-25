@@ -2,8 +2,8 @@
 
 Python bindings of the Rust crate
 [credit_portfolio_model](https://github.com/zoonders/credit_portfolio_model): correlated rating migrations of a
-credit portfolio, its loss distribution, value at risk, expected shortfall, contributions per borrower and importance
-sampling. The model and the input data are described in the README of the crate.
+credit portfolio, its loss distribution, value at risk, expected shortfall, contributions per borrower, scenarios and
+importance sampling. The model and the input data are described in the README of the crate.
 
 ## Installation
 The package is managed with [uv](https://docs.astral.sh/uv/). Building it needs a
@@ -47,6 +47,9 @@ dict(zip(contributions.borrower_ids, contributions.values))
 
 # VaR of the portfolio minus VaR of the portfolio without the borrower, for every borrower
 dict(zip(sim.borrower_ids, sim.incremental_value_at_risk(0.99)))
+
+# What the risk factors add to the expected shortfall, one row per borrower and one column per factor
+by_factor, baseline, factor_mean = sim.factor_contributions(0.99)
 ```
 
 Or build it in Python:
@@ -87,6 +90,18 @@ sim = pf.simulate(1_000_000, shift=shift)
 sim.expected_shortfall(0.999)   # all risk measures take the likelihood ratios `sim.weights` into account
 ```
 
+A scenario resizes borrowers or puts the portfolio under stress. With the same seed, trials and chunk size it uses the
+same random numbers, so the difference of the results is the effect of the scenario:
+
+```python
+stressed = pf.scenario(
+    scale={"A": 0.5},               # half of the valuations, 0 removes the borrower
+    factor_shift=[1.0, 0.0],        # added to the risk factors, positive values are adverse (with positive weights)
+    downgrade=1,                    # all borrowers one rating class worse
+)
+stressed.simulate(1_000_000).expected_shortfall(0.999) - pf.simulate(1_000_000).expected_shortfall(0.999)
+```
+
 A simulation can be continued, with the same result as simulating all trials at once:
 
 ```python
@@ -95,8 +110,8 @@ sim = sim.extend(400_000)       # 500,000 trials in total
 ```
 
 ## Dashboard
-The dashboard shows the loss distribution, the risk measures and the clients with the largest risk contributions in
-the browser, while the simulation is running:
+The dashboard shows the loss distribution, the risk measures and where the risk comes from in the browser, while the
+simulation is running:
 
 ```sh
 uv run cpm-dashboard ../data/sample                 # simulates the portfolio right away
@@ -114,12 +129,33 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
 
 * The simulation runs in batches. After every batch the page updates and adds a point to the charts of the results by
   number of trials, with their 95% confidence intervals. The slider goes back to the results after fewer trials
-* The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one
+* The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one,
+  and choose "Only the tail" to zoom into the losses beyond the 95% value at risk. Below, value at risk and expected
+  shortfall are compared at several levels
+* "Risk by factor" splits the expected shortfall into a baseline (the expected loss with all risk factors at their
+  average), what the factors add in the worst trials, and a rest due to single clients and their risk groups. In every
+  trial of the tail, the expected loss of a client given the factors is compared with the baseline, and the difference
+  is split between its factors in proportion to weight times factor. A factor that moved against the loss gets a
+  negative part
+* "Risk by risk group" sums up the contributions of the clients of a group, whatever they come from
 * The top clients are ranked by their contribution to the expected shortfall, or by incremental VaR, expected loss or
   current value. The search looks through all clients: `*` stands for any characters and `?` for a single one, without
-  them it finds all ids that contain the text
-* While the simulation runs, the contributions are estimates and the incremental VaR is updated only now and then. Both
-  are computed exactly after the last trial. This needs extra simulations of the same trials, so a run takes four to
+  them it finds all ids that contain the text. "Download csv" saves all clients, or those that match the search
+* The range of the incremental VaR is its 95% confidence interval. It is an approximation, which can be too narrow for
+  clients that make up much of the risk
+* Click a client to see its rating, factors, possible losses and its losses in the 30 worst trials
+* "Risk against size" compares the risk contribution of the clients with their current value. The dashed line is the
+  average of the portfolio, the marked clients exceed it by the largest amounts
+* "What if" simulates the same trials with removed or resized clients or under stress, and compares the results:
+    * A shock moves the mean of a risk factor by a number of standard deviations, positive values are adverse. Its
+      randomness stays. "Correlated factors move along" moves the others by what their correlation with it suggests
+    * With worse ratings, all clients get the average transition probabilities of the clients now in the worse class, at
+      most the last one before default. Losses are relative to today's value
+    * The error of a change comes from 20 parts of the trials. It is left out with less than 5 trials beyond the VaR
+      in each of them
+* "Save report" saves the page as a single html file, which needs neither the server nor internet access
+* While the simulation runs, the contributions are estimates, and the incremental VaR, the risk by factor and the worst
+  trials are updated only now and then. All of them are updated after the last trial. This needs extra simulations of the same trials, so a run takes four to
   five times as long as `simulate` alone
 * The results are those of `simulate` with the same seed and `chunk_size=1_000`
 * A simulation can be paused, and continued with more trials

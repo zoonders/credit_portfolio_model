@@ -5,6 +5,7 @@ pub mod exposure;
 pub mod borrower;
 pub mod risk_group;
 pub mod portfolio;
+pub mod scenario;
 pub mod input;
 pub mod synthetic;
 pub mod risk_measures;

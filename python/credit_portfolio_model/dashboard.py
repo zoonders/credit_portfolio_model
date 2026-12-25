@@ -1,4 +1,4 @@
-"""Live dashboard of a simulation in the browser: largest clients and loss distribution.
+"""Live dashboard of a simulation in the browser: loss distribution, where the risk comes from, scenarios.
 
     python -m credit_portfolio_model.dashboard ../data/sample
 
@@ -11,6 +11,8 @@ The server only uses the standard library and listens on this computer only by d
 """
 
 import argparse
+import csv
+import io
 import json
 import math
 import os
@@ -33,8 +35,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 from . import MeanShift, Portfolio, Simulation
+from ._analysis import Measures, Scenario, change_errors, measures
 
-__all__ = ["CHUNK_SIZE", "CSV_FILES", "Session", "Settings", "Snapshot", "main", "make_server", "serve"]
+__all__ = ["CHUNK_SIZE", "CSV_FILES", "Scenario", "Session", "Settings", "Snapshot", "main", "make_server", "serve"]
 
 CSV_FILES = (
     "correlation_matrix.csv",
@@ -53,6 +56,7 @@ MAX_TRIALS = 20_000_000
 MAX_SNAPSHOTS = 300
 MAX_UPLOAD = 1 << 30
 TOP_CLIENTS = 15
+RANKS = ("contribution", "incremental", "expected_loss", "value")
 MAX_FOUND = 200
 """Most clients listed by a search"""
 BINS = 60
@@ -60,10 +64,16 @@ BATCH_SECONDS = 0.4
 """Longest time between two updates the batch size aims at"""
 GROWTH = 0.1
 """Size of a batch relative to the trials so far"""
-INCREMENTAL_GROWTH = 4
-"""The incremental value at risk is updated when the trials grew by this factor, and at the end"""
-Z95 = 1.959964
-"""Quantile of the normal distribution for 95% confidence intervals"""
+DETAILS_GROWTH = 4
+"""The incremental value at risk and the worst trials are updated when the trials grew by this factor, and at the end"""
+LEVELS = (0.95, 0.99, 0.995, 0.999, 0.9997)
+"""Levels of the tail view, besides the one of the settings"""
+WORST_TRIALS = 30
+"""Trials with the largest losses that are shown per client"""
+MAX_GROUPS = 50
+"""Most risk groups listed"""
+MAX_POINTS = 3_000
+"""Most clients in the chart of risk against size"""
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -90,6 +100,28 @@ class Settings:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True, eq=False)
+class Details:
+    """Results that need to simulate trials again"""
+
+    trials: int
+    """Number of trials they are based on"""
+    incremental: NDArray[np.float64]
+    """Incremental value at risk per borrower"""
+    incremental_error: NDArray[np.float64]
+    """Its standard error, `nan` if there are too few trials"""
+    factor_mean: NDArray[np.float64]
+    """Mean of every risk factor in the tail"""
+    factors: NDArray[np.float64]
+    """Contributions of the risk factors (columns) to the expected shortfall per borrower (rows)"""
+    baseline: NDArray[np.float64]
+    """Expected loss with average risk factors per borrower"""
+    worst: NDArray[np.float64]
+    """Largest losses of the portfolio, descending"""
+    worst_clients: NDArray[np.float64]
+    """Losses of all borrowers (columns) in these trials (rows)"""
+
+
+@dataclass(frozen=True, kw_only=True, slots=True, eq=False)
 class Snapshot:
     """Results after a number of trials. The standard errors and intervals are the uncertainty
     due to the limited number of trials."""
@@ -106,10 +138,10 @@ class Snapshot:
     expected_shortfall_error: float
     contributions: NDArray[np.float64]
     """Contributions to the expected shortfall per borrower"""
-    incremental: NDArray[np.float64] | None = None
-    """Incremental value at risk per borrower"""
-    incremental_trials: int = 0
-    """Number of trials `incremental` is based on, which is not updated in every snapshot"""
+    measures: Sequence[Measures] = ()
+    """Risk measures at all levels of the tail view that the trials are enough for"""
+    details: "Details | None" = None
+    """Not updated in every snapshot"""
     final: bool = False
     """The contributions use the final value at risk for all trials, not the one at the time"""
 
@@ -117,26 +149,20 @@ class Snapshot:
     def of(cls, sim: Simulation, level: float, seconds: float, contributions: NDArray[np.float64]) -> "Snapshot":
         losses, n = sim.losses, sim.num_trials
         weights = 1.0 if sim.weights is None else sim.weights
-        var, es = sim.value_at_risk(level), sim.expected_shortfall(level)
-        root = math.sqrt(n)
-        # Standard error of the simulated probability to exceed the VaR, as a shift of its level
-        shift = Z95 * float(np.std(weights * (losses >= var))) / root
-        low, high = level - shift, level + shift
+        known = measures(sim, {level} | {q for q in LEVELS if (1 - q) * n >= 1})
+        own = next(m for m in known if m.level == level)
         return cls(
             trials=n,
             seconds=seconds,
             mean=sim.mean,
-            mean_error=float(np.std(weights * losses)) / root,
+            mean_error=float(np.std(weights * losses)) / math.sqrt(n),
             std_dev=sim.std_dev,
-            value_at_risk=var,
-            value_at_risk_interval=(
-                sim.value_at_risk(low) if low > 0 else None,
-                # Needs at least one trial beyond the limit
-                sim.value_at_risk(high) if (1 - high) * n >= 1 else None,
-            ),
-            expected_shortfall=es,
-            expected_shortfall_error=float(np.std(weights * np.maximum(losses - var, 0))) / (1 - level) / root,
+            value_at_risk=own.value_at_risk,
+            value_at_risk_interval=own.value_at_risk_interval,
+            expected_shortfall=own.expected_shortfall,
+            expected_shortfall_error=own.expected_shortfall_error,
             contributions=contributions,
+            measures=known,
         )
 
     def statistics(self) -> dict[str, Any]:
@@ -162,6 +188,16 @@ def bin_edges(low: float, high: float, bins: int = BINS) -> NDArray[np.float64]:
     width = next(m * power for m in (1, 2, 2.5, 5, 10) if m * power >= raw * (1 - 1e-9))
     steps = np.arange(math.floor(low / width), math.ceil(high / width) + 1, dtype=np.float64)
     return np.multiply(steps, width, dtype=np.float64)
+
+
+def _histogram(losses: NDArray[np.float64], weights: NDArray[np.float64] | None, edges: NDArray[np.float64]) -> list[float]:
+    """Share of the trials per bin"""
+    return (np.histogram(losses, edges, weights=weights)[0] / len(losses)).tolist()
+
+
+def _finite(x: float) -> float | None:
+    """`x` as a value of json, which has no nan"""
+    return float(x) if math.isfinite(x) else None
 
 
 class _Stopped(Exception):
@@ -209,6 +245,7 @@ class Session:
         self.history: list[Snapshot] = []
         self._edges = np.zeros(0)
         self._view: tuple[Simulation | None, int, dict[str, Any]] = (None, 0, {})
+        self._scenario: dict[str, Any] | None = None
 
     # Commands
 
@@ -221,6 +258,8 @@ class Session:
                 self._ids = portfolio.borrower_ids
                 self._expected_loss = portfolio.borrower_expected_loss
                 self._value = portfolio.borrower_value
+                self._deviation = np.sqrt(np.diag(portfolio.correlation))
+                self._groups, self._group = np.unique(portfolio.borrower_risk_group, return_inverse=True)
                 self._reset(self.settings)
 
     def load_csv(self, contents: Mapping[str, str], name: str = "Portfolio") -> None:
@@ -259,6 +298,16 @@ class Session:
             with self._lock:
                 self.settings = settings
             self._launch()
+
+    def compare(self, scenario: Scenario) -> None:
+        """Simulate the same trials in a scenario and compare the results"""
+        with self._command:
+            if self._sim is None or self.portfolio is None or self.status not in ("done", "paused"):
+                raise ValueError("wait for the end of the simulation, or pause it")
+            changed = scenario.apply(self.portfolio)
+            self._thread = threading.Thread(target=self._compare, args=(changed, scenario, self.status), name="scenario", daemon=True)
+            self.status, self.refined = "scenario", 0.0
+            self._thread.start()
 
     def pause(self) -> None:
         """Stop after the current batch"""
@@ -322,36 +371,51 @@ class Session:
                 if len(self.history) > MAX_SNAPSHOTS:
                     self.history = self.history[:-1:2] + self.history[-1:]
             rate = batch / (time.perf_counter() - start)
-            if not self._update_incremental(final=False):
+            if not self._update_details(final=False):
                 return False
         return True
 
-    def _update_incremental(self, final: bool) -> bool:
-        """Incremental value at risk of the last snapshot, if it is time for it. In between, the
-        snapshots keep the previous values. `False` if stopped before the end"""
+    def _update_details(self, final: bool) -> bool:
+        """Details of the last snapshot, if it is time for them. In between, the snapshots keep the
+        previous ones. `False` if stopped before the end"""
         sim = self._sim
         assert sim is not None
         n = sim.num_trials
-        if self.history[-1].incremental_trials == 0 and len(self.history) > 1:
-            previous = self.history[-2]
-            self._change_last(incremental=previous.incremental, incremental_trials=previous.incremental_trials)
-        known = self.history[-1].incremental_trials
-        if known == n or not final and (n < INCREMENTAL_GROWTH * known or n == self.settings.trials):
+        if self.history[-1].details is None and len(self.history) > 1:
+            self._change_last(details=self.history[-2].details)
+        details = self.history[-1].details
+        known = details.trials if details else 0
+        if known == n or not final and (n < DETAILS_GROWTH * known or n == self.settings.trials):
             return True
-
-        def callback(share: float) -> None:
-            self.refined = share
-            if self._stop.is_set():
-                raise _Stopped
 
         self.refined, self.status = 0.0, "incremental"
         try:
-            values = sim.incremental_value_at_risk(self.settings.level, callback=callback)
+            values, errors = sim.incremental_value_at_risk_with_error(self.settings.level, callback=self._progress)
         except _Stopped:
             return False
-        self._change_last(incremental=values, incremental_trials=n)
+        count = min(WORST_TRIALS, n)
+        worst = np.argpartition(sim.losses, n - count)[n - count :]
+        worst = worst[np.argsort(-sim.losses[worst], kind="stable")]
+        factors, baseline, factor_mean = sim.factor_contributions(self.settings.level)
+        self._change_last(
+            details=Details(
+                trials=n,
+                incremental=values,
+                incremental_error=errors,
+                factor_mean=factor_mean,
+                factors=factors,
+                baseline=baseline,
+                worst=sim.losses[worst],
+                worst_clients=sim.trial_losses(worst),
+            )
+        )
         self.status = "running"
         return True
+
+    def _progress(self, share: float) -> None:
+        self.refined = share
+        if self._stop.is_set():
+            raise _Stopped
 
     def _change_last(self, **changes: Any) -> None:
         with self._lock:
@@ -361,7 +425,7 @@ class Session:
         """Exact contributions with the final value at risk for all trials"""
         sim, level = self._sim, self.settings.level
         assert sim is not None
-        if not self._update_incremental(final=True):
+        if not self._update_details(final=True):
             return False
         if self.history[-1].final:
             return True
@@ -378,13 +442,75 @@ class Session:
         self._change_last(contributions=tail / ((1 - level) * total), final=True)
         return True
 
+    # Scenario thread
+
+    def _compare(self, changed: Portfolio, scenario: Scenario, status: str) -> None:
+        try:
+            result = self._scenario_result(changed, scenario)
+            with self._lock:
+                self._scenario = result or self._scenario
+                self.status = status
+        except Exception as e:  # shown on the page, nobody waits for this thread
+            with self._lock:
+                self.status, self.error = "error", str(e)
+
+    def _scenario_result(self, changed: Portfolio, scenario: Scenario) -> dict[str, Any] | None:
+        """Results before and after, `None` if stopped before the end"""
+        base, pf, cfg = self._sim, self.portfolio, self.settings
+        assert base is not None and pf is not None
+        total = base.num_trials
+        part = math.ceil(total / 20 / CHUNK_SIZE) * CHUNK_SIZE
+        sim: Simulation | None = None
+        while (n := sim.num_trials if sim else 0) < total:
+            if self._stop.is_set():
+                return None
+            batch = min(part, total - n)
+            # The same random numbers as those of `base`
+            sim = sim.extend(batch) if sim else changed.simulate(batch, chunk_size=CHUNK_SIZE, seed=cfg.seed, shift=self._shift)
+            self.refined = (n + batch) / total
+        assert sim is not None
+
+        def results(pf: Portfolio, sim: Simulation) -> dict[str, float]:
+            return {
+                "value": float(pf.borrower_value.sum()),
+                "expected_loss": pf.expected_loss,
+                "std_dev": sim.std_dev,
+                "var": sim.value_at_risk(cfg.level),
+                "es": sim.expected_shortfall(cfg.level),
+            }
+
+        before, after = results(pf, base), results(changed, sim)
+        edges = bin_edges(
+            float(min(base.losses.min(), sim.losses.min())),
+            max(min(float(s.losses.max()), 2 * r["es"] - r["var"]) for s, r in ((base, before), (sim, after))),
+        )
+        return {
+            "trials": total,
+            "level": cfg.level,
+            "changes": {
+                "clients": dict(scenario.clients),
+                "factor": scenario.factor,
+                "shock": scenario.shock,
+                "correlated": scenario.correlated,
+                "downgrade": scenario.downgrade,
+            },
+            "before": before,
+            "after": after,
+            "errors": change_errors(base, sim, cfg.level),
+            "edges": edges.tolist(),
+            "mass_before": _histogram(base.losses, base.weights, edges),
+            "mass_after": _histogram(sim.losses, sim.weights, edges),
+        }
+
     # State for the page
 
-    def state(self, trials: int | None = None, rank: str = "contribution", search: str = "") -> dict[str, Any]:
+    def state(
+        self, trials: int | None = None, rank: str = "contribution", search: str = "", client: str | None = None
+    ) -> dict[str, Any]:
         """Everything the page shows, as of the snapshot closest to `trials` (default: the last).
 
         The clients are the first ones by `rank` out of those that match `search`, see
-        `client_filter`.
+        `client_filter`. `client` is the id of the one to show the details of.
         """
         with self._lock:
             cfg, pf, history, sim, edges = self.settings, self.portfolio, self.history, self._sim, self._edges
@@ -401,6 +527,7 @@ class Session:
                 "portfolio": None,
                 "history": [s.statistics() for s in history],
                 "view": None,
+                "scenario": self._scenario,
             }
             if pf is None:
                 return out
@@ -412,58 +539,180 @@ class Session:
                 "expected_loss": pf.expected_loss,
                 "value": float(self._value.sum()),
             }
-            snapshot = None
-            if sim is not None and history:
-                snapshot = history[-1] if trials is None else min(history, key=lambda s: abs(s.trials - trials))
-            clients = self._clients(snapshot, rank, client_filter(search))
-        if sim is None or snapshot is None:
-            return out
-        out["view"] = {
-            "trials": snapshot.trials,
-            **clients,
-            "incremental_trials": snapshot.incremental_trials,
-            "final": snapshot.final,
-            "histogram": self._histogram(sim, snapshot.trials, edges),
-        }
+            snapshot = self._snapshot(trials)
+            if sim is None or snapshot is None:
+                return out
+            view = {
+                "trials": snapshot.trials,
+                **self._clients(snapshot, rank, client_filter(search)),
+                "details_trials": snapshot.details.trials if snapshot.details else 0,
+                "final": snapshot.final,
+                "measures": [m.to_json() for m in snapshot.measures],
+                **self._sources(snapshot),
+                "points": self._points(snapshot),
+                "client": self._client(snapshot, client) if client in self._ids else None,
+            }
+        out["view"] = view | self._histograms(sim, snapshot, edges)
         return out
 
-    def _clients(self, snapshot: Snapshot | None, rank: str, pattern: re.Pattern[str] | None) -> dict[str, Any]:
-        if snapshot is None:
-            return {}
-        columns: dict[str, NDArray[np.float64] | None] = {
+    def _snapshot(self, trials: int | None) -> Snapshot | None:
+        if not self.history or trials is None:
+            return self.history[-1] if self.history else None
+        return min(self.history, key=lambda s: abs(s.trials - trials))
+
+    def _columns(self, snapshot: Snapshot) -> dict[str, NDArray[np.float64] | None]:
+        """Results per client"""
+        details = snapshot.details
+        return {
             "contribution": snapshot.contributions,
-            "incremental": snapshot.incremental,
+            "incremental": details.incremental if details else None,
+            "incremental_error": details.incremental_error if details else None,
             "expected_loss": self._expected_loss,
             "value": self._value,
         }
-        if rank not in columns:
-            raise ValueError(f"rank must be one of {', '.join(columns)}")
+
+    def _found(self, snapshot: Snapshot, rank: str, pattern: re.Pattern[str] | None) -> list[tuple[int, int]]:
+        """Position by `rank` and index of the clients that match"""
+        columns = self._columns(snapshot)
+        if rank not in RANKS:
+            raise ValueError(f"rank must be one of {', '.join(RANKS)}")
         by = columns[rank]
         order = np.arange(len(self._ids)) if by is None else np.argsort(-by, kind="stable")
-        found = [(i, b) for i, b in enumerate(order.tolist(), 1) if pattern is None or pattern.match(self._ids[b])]
+        return [(i, b) for i, b in enumerate(order.tolist(), 1) if pattern is None or pattern.match(self._ids[b])]
+
+    def _clients(self, snapshot: Snapshot, rank: str, pattern: re.Pattern[str] | None) -> dict[str, Any]:
+        found = self._found(snapshot, rank, pattern)
         shown = found[: TOP_CLIENTS if pattern is None else MAX_FOUND]
+        columns = self._columns(snapshot)
         return {
             "clients": [
                 {"position": i, "id": self._ids[b]}
-                | {name: None if c is None else float(c[b]) for name, c in columns.items()}
+                | {name: None if c is None else _finite(c[b]) for name, c in columns.items()}
                 for i, b in shown
             ],
             "found": len(found),
             "found_contribution": float(snapshot.contributions[[b for _, b in found]].sum()),
         }
 
-    def _histogram(self, sim: Simulation, trials: int, edges: NDArray[np.float64]) -> dict[str, Any]:
-        """Distribution of the first `trials` trials, kept for the next request"""
-        cached_sim, cached_trials, histogram = self._view
+    def clients_csv(self, trials: int | None = None, rank: str = "contribution", search: str = "") -> str:
+        """Table of all clients that match `search`, see `state`"""
+        with self._lock:
+            snapshot = self._snapshot(trials)
+            if snapshot is None:
+                raise ValueError("there are no results yet")
+            es = snapshot.expected_shortfall
+            columns = {
+                "es_contribution": snapshot.contributions,
+                "es_share": snapshot.contributions / es if es > 0 else np.full(len(self._ids), np.nan),
+            }
+            if snapshot.details:
+                columns["incremental_var"] = snapshot.details.incremental
+                columns["incremental_var_error"] = snapshot.details.incremental_error
+            columns |= {"expected_loss": self._expected_loss, "current_value": self._value}
+            found = self._found(snapshot, rank, client_filter(search))
+            ids, groups = self._ids, self._groups[self._group]
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["borrower_id", "risk_group", *columns])
+        for _, b in found:
+            values = (_finite(c[b]) for c in columns.values())
+            writer.writerow([ids[b], groups[b], *("" if x is None else x for x in values)])
+        return out.getvalue()
+
+    def _sources(self, snapshot: Snapshot) -> dict[str, Any]:
+        """Expected shortfall by source of risk and by risk group.
+
+        The sources are the baseline and the risk factors (see `Simulation.factor_contributions`),
+        and the rest: the losses that the factors do not explain, due to single clients and their
+        risk groups.
+        """
+        risk, value, details = snapshot.contributions, self._value, snapshot.details
+        sources = None
+        if details:
+            by_factor, baseline = details.factors.sum(axis=0), float(details.baseline.sum())
+            sources = {
+                "baseline": baseline,
+                "factors": by_factor.tolist(),
+                "specific": float(risk.sum()) - baseline - float(by_factor.sum()),
+                "factor_mean": (details.factor_mean / self._deviation).tolist(),
+            }
+        size = np.bincount(self._group)
+        group_risk, group_value = np.bincount(self._group, risk), np.bincount(self._group, value)
+        order = np.argsort(-group_risk, kind="stable")[:MAX_GROUPS].tolist()
+        return {
+            "sources": sources,
+            "groups": [
+                {
+                    "id": str(self._groups[g]),
+                    "clients": int(size[g]),
+                    "contribution": float(group_risk[g]),
+                    "value": float(group_value[g]),
+                }
+                for g in order
+            ],
+        }
+
+    def _points(self, snapshot: Snapshot) -> dict[str, Any]:
+        """Risk contribution and current value of the clients, the ones with the most risk if there
+        are too many"""
+        risk = snapshot.contributions
+        shown = np.arange(len(risk))
+        if len(risk) > MAX_POINTS:
+            shown = np.sort(np.argpartition(-risk, MAX_POINTS)[:MAX_POINTS])
+        return {
+            "ids": [self._ids[b] for b in shown.tolist()],
+            "contribution": risk[shown].tolist(),
+            "value": self._value[shown].tolist(),
+        }
+
+    def _client(self, snapshot: Snapshot, client: str) -> dict[str, Any]:
+        """Everything about one client"""
+        assert self.portfolio is not None
+        b = self._ids.index(client)
+        data = self.portfolio.borrower(client)
+        assert isinstance(data.risk_factors, Mapping)
+        exposures = np.asarray(data.valuations, dtype=np.float64)
+        valuations = exposures.sum(axis=0)
+        details = snapshot.details
+        return {
+            "id": client,
+            "risk_group": data.risk_group,
+            "group_clients": int(np.count_nonzero(self._group == self._group[b])),
+            "position": 1 + int(np.count_nonzero(snapshot.contributions > snapshot.contributions[b])),
+            "rating": data.rating,
+            "exposures": len(exposures),
+            **{name: None if c is None else _finite(c[b]) for name, c in self._columns(snapshot).items()},
+            "factors": [
+                {"factor": k, "weight": w, "risk": float(details.factors[b, k]) if details else None}
+                for k, w in sorted(data.risk_factors.items())
+            ],
+            "r2": data.r2,
+            "baseline": float(details.baseline[b]) if details else None,
+            "specific": float(snapshot.contributions[b] - details.baseline[b] - details.factors[b].sum()) if details else None,
+            "ratings": [
+                {"probability": float(p), "loss": float(valuations[data.rating] - v)}
+                for p, v in zip(np.asarray(data.transition_probabilities), valuations)
+            ],
+            "worst": {"portfolio": details.worst.tolist(), "client": details.worst_clients[:, b].tolist()} if details else None,
+        }
+
+    def _histograms(self, sim: Simulation, snapshot: Snapshot, edges: NDArray[np.float64]) -> dict[str, Any]:
+        """Distribution of the trials of a snapshot and its tail, kept for the next request"""
+        cached_sim, cached_trials, histograms = self._view
+        trials = snapshot.trials
         if cached_sim is not sim or cached_trials != trials:
             losses = sim.losses[:trials]
             weights = None if sim.weights is None else sim.weights[:trials]
-            mass = np.histogram(losses, edges, weights=weights)[0] / trials
             above = losses > edges[-1]
             beyond = float(np.count_nonzero(above) if weights is None else weights[above].sum()) / trials
-            histogram = {"edges": edges.tolist(), "mass": mass.tolist(), "beyond": beyond, "max": float(losses.max())}
-            self._view = (sim, trials, histogram)
-        return histogram
+            largest = float(losses.max())
+            tail_edges = bin_edges(snapshot.measures[0].value_at_risk, largest)
+            histograms = {
+                "histogram": {"edges": edges.tolist(), "mass": _histogram(losses, weights, edges), "beyond": beyond, "max": largest},
+                "tail": {"edges": tail_edges.tolist(), "mass": _histogram(losses, weights, tail_edges), "beyond": 0.0, "max": largest},
+            }
+            self._view = (sim, trials, histograms)
+        return histograms
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -477,11 +726,16 @@ class _Handler(BaseHTTPRequestHandler):
         if url.path == "/":
             page = files(__package__).joinpath("dashboard.html").read_bytes()
             self._send(200, page, "text/html; charset=utf-8")
-        elif url.path == "/api/state":
+        elif url.path in ("/api/state", "/api/clients.csv"):
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            session = self.server.session
             try:
                 trials = int(query["trials"]) if "trials" in query else None
-                self._json(200, self.server.session.state(trials, query.get("rank", "contribution"), query.get("search", "")))
+                rank, search = query.get("rank", "contribution"), query.get("search", "")
+                if url.path == "/api/state":
+                    self._json(200, session.state(trials, rank, search, query.get("client")))
+                else:
+                    self._send(200, session.clients_csv(trials, rank, search).encode(), "text/csv; charset=utf-8")
             except ValueError as e:
                 self._json(400, {"error": str(e)})
         else:
@@ -523,6 +777,8 @@ class _Handler(BaseHTTPRequestHandler):
             session.start(Settings(**data))
         elif path == "/api/resume":
             session.resume(data["trials"])
+        elif path == "/api/scenario":
+            session.compare(Scenario(**data))
         elif path == "/api/pause":
             session.pause()
         else:

@@ -107,6 +107,20 @@ pub fn read_portfolio(path: &Path) -> Result<Portfolio> {
 /// [`read_portfolio`] that also returns the borrower ids in portfolio order, i.e. in the order
 /// of the per-borrower results of the simulation
 pub fn read_portfolio_with_ids(path: &Path) -> Result<(Portfolio, Vec<String>)> {
+    read_portfolio_with_names(path).map(|(pf, names)| (pf, names.borrowers))
+}
+
+/// Identifiers of the input files, in portfolio order
+#[derive(Debug, Clone, PartialEq)]
+pub struct Names {
+    /// Id of every borrower
+    pub borrowers: Vec<String>,
+    /// Id of every risk group
+    pub risk_groups: Vec<String>,
+}
+
+/// [`read_portfolio`] that also returns the ids of the borrowers and risk groups
+pub fn read_portfolio_with_names(path: &Path) -> Result<(Portfolio, Names)> {
     let cov = read_correlation_matrix(path)?;
     let num_risk_factors = cov.ncols();
 
@@ -141,8 +155,8 @@ pub fn read_portfolio_with_ids(path: &Path) -> Result<(Portfolio, Vec<String>)> 
     }
 
     let mut pf = Portfolio::new(cov);
-    let mut ids = Vec::new();
-    for borr_list in risk_groups.into_values() {
+    let mut names = Names { borrowers: Vec::new(), risk_groups: Vec::new() };
+    for (group_id, borr_list) in risk_groups {
         let mut rg = risk_group::RiskGroup::new();
 
         for borr in borr_list {
@@ -157,11 +171,12 @@ pub fn read_portfolio_with_ids(path: &Path) -> Result<(Portfolio, Vec<String>)> 
                 b.add_exposure(exposure::Exposure::new(val));
             }
             rg.add_borrower(b);
-            ids.push(borr.borrower_id);
+            names.borrowers.push(borr.borrower_id);
         }
         pf.add_risk_group(rg);
+        names.risk_groups.push(group_id);
     }
-    Ok((pf, ids))
+    Ok((pf, names))
 }
 
 fn write_rows<T: Serialize>(path: &Path, file: &str, rows: impl IntoIterator<Item = T>) -> Result<()> {

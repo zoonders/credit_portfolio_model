@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from os import PathLike
 from typing import final
 
@@ -60,6 +60,34 @@ class Portfolio:
     @property
     def borrower_value(self) -> NDArray[np.float64]:
         """Current valuation of all exposures per borrower."""
+
+    @property
+    def borrower_risk_group(self) -> list[str]:
+        """Risk group per borrower."""
+
+    def borrower(self, id: str) -> Borrower:
+        """All input data of one borrower."""
+
+    def scenario(
+        self,
+        *,
+        scale: Mapping[str, float] | None = None,
+        factor_shift: ArrayLike | None = None,
+        downgrade: int = 0,
+    ) -> Portfolio:
+        """This portfolio with resized borrowers or under stress, with the same `borrower_ids`.
+
+        Simulated with the same trials, chunk size and seed, every borrower gets the same random
+        numbers, so the difference of the results is the effect of the scenario.
+
+        `scale` maps borrower ids to a factor on their valuations, `0` removes a borrower.
+        `factor_shift` is added to the risk factors, one value per factor: with positive weights,
+        positive values lead to worse ratings. `downgrade` is the number of rating classes all
+        borrowers get worse, at most to the last one before default. They get the average
+        transition probabilities of the borrowers now in the new class (if there are none: of the
+        nearest worse class with borrowers, or else the nearest better one). Losses
+        are relative to the valuation in the current class.
+        """
 
     def simulate(
         self,
@@ -187,6 +215,38 @@ class Simulation:
         simulated a second time. Unlike `es_contributions`, the values do not add up to the risk
         of the portfolio. `callback` is called about every 50 ms with the finished share of the
         work; an exception in it, or Ctrl-C, ends the computation.
+        """
+
+    def incremental_value_at_risk_with_error(
+        self,
+        level: float,
+        *,
+        progress: bool = False,
+        callback: Callable[[float], object] | None = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """`incremental_value_at_risk` and the standard errors of its values.
+
+        The errors are the uncertainty due to the limited number of trials. They are `nan` if
+        there are too few trials beyond `level` to estimate them.
+        """
+
+    def factor_contributions(
+        self, level: float, *, max_trials: int = 2_000
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """Split of `es_contributions` by risk factor: `(contributions, baseline, factor_mean)`.
+
+        `contributions` has one row per borrower and one column per risk factor: what the factor
+        adds to the expected loss of the borrower in the trials beyond `level`. `baseline` is the
+        expected loss per borrower with all factors at their average, and `factor_mean` the mean
+        of every factor in the tail. What is missing up to `es_contributions` is due to the
+        borrower itself and its risk group.
+        At most about `max_trials` trials, spread evenly over the tail, are evaluated.
+        """
+
+    def trial_losses(self, trials: ArrayLike) -> NDArray[np.float64]:
+        """Loss of every borrower in single trials: one row per trial index, one column per borrower.
+
+        Only the chunks with these trials are simulated again, so a few trials are fast.
         """
 
 @final

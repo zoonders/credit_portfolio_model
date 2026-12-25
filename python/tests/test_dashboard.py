@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import threading
 import urllib.error
@@ -9,7 +11,8 @@ import pytest
 
 import credit_portfolio_model as cpm
 from credit_portfolio_model import dashboard
-from credit_portfolio_model.dashboard import CHUNK_SIZE, CSV_FILES, Session, Settings
+from credit_portfolio_model._analysis import change_errors
+from credit_portfolio_model.dashboard import CHUNK_SIZE, CSV_FILES, Scenario, Session, Settings
 
 SAMPLE = Path(__file__).parents[2] / "data" / "sample"
 CONTENTS = {f: (SAMPLE / f).read_text() for f in CSV_FILES}
@@ -73,10 +76,10 @@ def test_dashboard_equals_a_single_run(sample):
     assert last.final
     assert last.value_at_risk == sim.value_at_risk(0.99)
     np.testing.assert_allclose(last.contributions, sim.es_contributions(0.99).values, rtol=1e-9)
-    assert last.incremental_trials == 100_000
-    np.testing.assert_array_equal(last.incremental, sim.incremental_value_at_risk(0.99))
+    assert last.details.trials == 100_000
+    np.testing.assert_array_equal(last.details.incremental, sim.incremental_value_at_risk(0.99))
     # Updated now and then before
-    updates = [s.incremental_trials for s in session.history]
+    updates = [s.details.trials for s in session.history]
     assert updates == sorted(updates) and updates[0] == CHUNK_SIZE and 3 <= len(set(updates)) <= 6
 
     trials = [s.trials for s in session.history]
@@ -97,7 +100,7 @@ def test_top_clients(sample):
     session = finished(sample, trials=20_000)
     for rank, values in (
         ("contribution", session.history[-1].contributions),
-        ("incremental", session.history[-1].incremental),
+        ("incremental", session.history[-1].details.incremental),
         ("expected_loss", sample.borrower_expected_loss),
         ("value", sample.borrower_value),
     ):
@@ -115,6 +118,140 @@ def test_top_clients(sample):
     assert session.state(search="nothing")["view"]["clients"] == []
     with pytest.raises(ValueError, match="rank"):
         session.state(rank="id")
+
+
+def test_sources_of_risk(sample):
+    session = finished(sample, trials=50_000, level=0.99)
+    last = session.history[-1]
+    view = session.state()["view"]
+    sources = view["sources"]
+    total = sources["baseline"] + sum(sources["factors"]) + sources["specific"]
+    assert total == pytest.approx(last.expected_shortfall)
+    assert all(m > 0 for m in sources["factor_mean"])
+    groups = view["groups"]
+    assert sum(g["contribution"] for g in groups) == pytest.approx(last.expected_shortfall)
+    assert sum(g["value"] for g in groups) == pytest.approx(sample.borrower_value.sum())
+    for g in groups:
+        members = [b for b, group in enumerate(sample.borrower_risk_group) if group == g["id"]]
+        assert g["clients"] == len(members)
+        assert g["contribution"] == pytest.approx(last.contributions[members].sum())
+    assert view["points"]["ids"] == sample.borrower_ids
+    assert view["points"]["contribution"] == list(last.contributions)
+
+
+def test_points_are_limited(monkeypatch):
+    monkeypatch.setattr(dashboard, "MAX_POINTS", 20)
+    session = finished(cpm.Portfolio.synthetic(num_risk_factors=5, num_risk_groups=30, num_borrowers=60), trials=5_000)
+    risk = session.history[-1].contributions
+    assert sorted(session.state()["view"]["points"]["contribution"]) == sorted(risk)[-20:]
+
+
+def test_client_details(sample):
+    session = finished(sample, trials=20_000, level=0.99)
+    sim = sample.simulate(20_000, chunk_size=CHUNK_SIZE)
+    worst = np.sort(sim.losses)[::-1][: dashboard.WORST_TRIALS]
+    total = np.zeros(len(worst))
+    for b, name in enumerate(sample.borrower_ids):
+        c = session.state(client=name)["view"]["client"]
+        assert (c["id"], c["risk_group"], c["value"]) == (name, sample.borrower_risk_group[b], sample.borrower_value[b])
+        assert c["baseline"] + sum(f["risk"] for f in c["factors"]) + c["specific"] == pytest.approx(c["contribution"])
+        assert sum(r["probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["expected_loss"])
+        assert c["ratings"][c["rating"]]["loss"] == 0
+        assert c["worst"]["portfolio"] == list(worst)
+        total += c["worst"]["client"]
+    np.testing.assert_allclose(total, worst)
+    assert session.state(client="nobody")["view"]["client"] is None
+
+
+@pytest.mark.parametrize("importance_sampling", [False, True])
+def test_tail_levels(sample, importance_sampling):
+    session = finished(sample, trials=20_000, level=0.98, importance_sampling=importance_sampling)
+    sim, view = session._sim, session.state()["view"]
+    assert [m["level"] for m in view["measures"]] == [0.95, 0.98, 0.99, 0.995, 0.999, 0.9997]
+    for m in view["measures"]:
+        assert (m["var"], m["es"]) == (sim.value_at_risk(m["level"]), sim.expected_shortfall(m["level"]))
+    # Levels without a trial beyond them are left out at first
+    assert [m["level"] for m in session.state(1_000)["view"]["measures"]] == [0.95, 0.98, 0.99, 0.995, 0.999]
+    assert sum(view["tail"]["mass"]) == pytest.approx(0.05, abs=0.03)
+    assert view["tail"]["edges"][0] <= view["measures"][0]["var"] and view["tail"]["edges"][-1] >= sim.losses.max()
+
+
+@pytest.mark.parametrize("importance_sampling", [False, True])
+def test_scenario(sample, importance_sampling):
+    session = finished(sample, trials=40_000, level=0.99, importance_sampling=importance_sampling)
+    assert session.state()["scenario"] is None
+    session.compare(Scenario(clients={"B01": 0, "B02": 0.5}, factor=1, shock=2, downgrade=1))
+    session.join()
+    assert (session.status, session.error) == ("done", "")
+    result = session.state()["scenario"]
+    # Factor 1 moves by 2, the others by twice their correlation with it
+    changed = sample.scenario(scale={"B01": 0, "B02": 0.5}, factor_shift=2 * sample.correlation[1], downgrade=1)
+    sim = changed.simulate(40_000, chunk_size=CHUNK_SIZE, shift=session._shift)
+    assert result["after"]["es"] == sim.expected_shortfall(0.99)
+    assert result["after"]["expected_loss"] == changed.expected_loss
+    assert result["before"]["var"] == session.history[-1].value_at_risk
+    assert all(e > 0 for e in result["errors"].values())
+    # The simulation can go on, a new one forgets the scenario
+    session.resume(50_000)
+    session.join()
+    assert session.state()["scenario"]["trials"] == 40_000
+    with pytest.raises(ValueError, match="there is no risk factor 7"):
+        session.compare(Scenario(factor=7, shock=1))
+    session.start(Settings(trials=20_000_000))
+    with pytest.raises(ValueError, match="wait for the end"):
+        session.compare(Scenario(shock=1))
+    while not session.history:
+        pass
+    session.pause()
+    assert session.state()["scenario"] is None
+    # Also possible for a paused simulation, and can be stopped itself
+    session.compare(Scenario(shock=1))
+    session.pause()
+    assert session.status == "paused"
+
+
+def test_factor_shift():
+    correlation = np.array([[4.0, 1.0], [1.0, 1.0]])
+    np.testing.assert_allclose(Scenario(shock=2).factor_shift(correlation), [4, 2])
+    np.testing.assert_allclose(Scenario(factor=0, shock=2).factor_shift(correlation), [4, 1])
+    np.testing.assert_allclose(Scenario(factor=0, shock=2, correlated=False).factor_shift(correlation), [4, 0])
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [{}, {"clients": {"B01": 1}}, {"clients": {"B01": -1}}, {"clients": []}, {"shock": 11}, {"shock": float("nan")},
+     {"factor": -1, "shock": 1}, {"factor": "1", "shock": 1}, {"downgrade": -1}, {"downgrade": 0.5}],
+)
+def test_invalid_scenario(scenario):
+    with pytest.raises(ValueError):
+        Scenario(**scenario)
+
+
+@pytest.mark.parametrize("importance_sampling", [False, True])
+def test_errors_of_changes_match_the_spread_over_seeds(importance_sampling):
+    pf = cpm.Portfolio.synthetic(num_risk_factors=5, num_risk_groups=50, num_borrowers=100)
+    changed = Scenario(factor=0, shock=1, downgrade=1).apply(pf)
+    shift = pf.calibrate_shift(0.99, pilot_trials=20_000) if importance_sampling else None
+    changes, errors = [], []
+    for seed in range(80):
+        a, b = (p.simulate(20_000, chunk_size=CHUNK_SIZE, seed=seed, shift=shift) for p in (pf, changed))
+        changes.append([b.std_dev - a.std_dev, b.value_at_risk(0.99) - a.value_at_risk(0.99), b.expected_shortfall(0.99) - a.expected_shortfall(0.99)])
+        errors.append(list(change_errors(a, b, 0.99).values()))
+    np.testing.assert_allclose(np.mean(errors, axis=0), np.std(changes, axis=0), rtol=0.3)
+    assert set(change_errors(a, b, 0.9999).values()) == {None}
+
+
+def test_csv(sample):
+    session = Session()
+    session.load(sample)
+    with pytest.raises(ValueError, match="no results"):
+        session.clients_csv()
+    session = finished(sample, trials=5_000, level=0.99)
+    rows = list(csv.DictReader(io.StringIO(session.clients_csv(rank="value"))))
+    assert len(rows) == sample.num_borrowers
+    assert [float(r["current_value"]) for r in rows] == sorted(sample.borrower_value, reverse=True)
+    assert sum(float(r["es_share"]) for r in rows) == pytest.approx(1)
+    assert [r["borrower_id"] for r in csv.DictReader(io.StringIO(session.clients_csv(search="b?1")))] != []
 
 
 def test_search_covers_all_clients():
@@ -257,6 +394,13 @@ def test_server(server):
     state = json.loads(request(server, "/api/state?rank=value&trials=1000")[1])
     assert (state["status"], state["portfolio"]["name"], state["view"]["trials"]) == ("done", "Sample", 1_000)
     assert state["settings"] == settings
+    status, table = request(server, "/api/clients.csv?search=B01")
+    assert status == 200 and table.decode().splitlines()[1].startswith("B01,RG_A,")
+    assert request(server, "/api/scenario", {"clients": {"B01": 0}})[0] == 200
+    server.session.join()
+    state = json.loads(request(server, "/api/state?client=B01")[1])
+    assert state["scenario"]["changes"]["clients"] == {"B01": 0} and state["view"]["client"]["id"] == "B01"
+    assert request(server, "/api/scenario", {"clients": {"X": 0}})[0] == 400
     assert request(server, "/api/resume", {"trials": 5_000})[0] == 200
     server.session.join()
     assert json.loads(request(server, "/api/state")[1])["view"]["trials"] == 5_000

@@ -10,14 +10,14 @@
   color-scheme: light;
   --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
   --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,.10);
-  --series: #257de0; --button: #2370cd; --track: #cce3fd; --critical: #dc3c3d;
+  --series: #257de0; --series-2: #f47230; --button: #2370cd; --track: #cce3fd; --critical: #dc3c3d;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
     --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
     --grid: #303030; --axis: #474747; --border: rgba(255,255,255,.10);
-    --series: #338ced; --button: #2370cd; --track: #0e3d7e; --critical: #eb6263;
+    --series: #338ced; --series-2: #e76624; --button: #2370cd; --track: #0e3d7e; --critical: #eb6263;
   }
 }
 * { box-sizing: border-box; }
@@ -53,6 +53,9 @@ progress::-moz-progress-bar { background: var(--series); }
 .tile .value { font-size: 28px; font-weight: 600; line-height: 1.25; }
 .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+@media print { .card { break-inside: avoid; } }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 960px) { .two { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 960px) { .three { grid-template-columns: minmax(0, 1fr); } }
 svg { display: block; width: 100%; overflow: visible; }
 svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -62,23 +65,40 @@ svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nu
 .band { fill: var(--series); opacity: .13; }
 .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
 .ref { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.whisker { stroke: var(--series); stroke-width: 2; } .second .whisker { stroke: var(--series-2); }
+.second .dot, .dot.second { fill: var(--series-2); } .second .line, .line.second { stroke: var(--series-2); }
+.points { fill: none; stroke: var(--series); stroke-width: 7; stroke-linecap: round; opacity: .55; }
+svg text.name { fill: var(--ink); stroke: var(--surface); stroke-width: 4; stroke-linejoin: round; paint-order: stroke; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-2); font-size: 13px; margin: 8px 0; }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; background: var(--series); }
+.legend .second::before { background: var(--series-2); }
 .cross { stroke: var(--axis); }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
 th { font-weight: 400; color: var(--ink-2); font-size: 13px; }
 th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
-.clients td:nth-child(2) { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.clients td:nth-child(2), .names td:first-child { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
 .clients th:nth-child(2), .clients td:nth-child(2) { text-align: left; }
-.clients .plot { width: 30%; min-width: 60px; padding-right: 0; }
-.clients .plot div { height: 14px; background: var(--series); border-radius: 0 4px 4px 0; }
+.clients th:last-child, .clients td:last-child { text-align: center; }
+button.link { all: unset; cursor: pointer; text-decoration: underline; text-decoration-color: var(--axis); text-underline-offset: 3px; }
+button.link:hover { text-decoration-color: currentColor; } button.link:focus-visible { outline: 2px solid var(--series); }
+td input[type=checkbox] { min-height: 0; width: 16px; height: 16px; margin: 0; vertical-align: middle; accent-color: var(--series); }
+td input[type=number] { width: 90px; min-height: 30px; padding: 3px 8px; }
+.plot { width: 30%; min-width: 60px; padding-right: 0; }
+.plot div { height: 14px; background: var(--series); border-radius: 0 4px 4px 0; }
 .scroll { overflow: auto; max-height: 320px; }
 .clients-scroll { overflow: auto; max-height: 540px; }
-.clients thead th { position: sticky; top: 0; background: var(--surface); }
+.clients thead th, .names thead th { position: sticky; top: 0; background: var(--surface); }
 #search { width: 100%; }
 #found { margin: 8px 0; }
 summary { cursor: pointer; color: var(--ink-2); margin-top: 8px; }
 #tip { position: fixed; pointer-events: none; z-index: 1; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
 #tip div { color: var(--ink-2); } #tip b { color: var(--ink); }
+dialog { width: min(860px, calc(100vw - 24px)); max-height: calc(100vh - 32px); background: var(--surface); color: var(--ink); border: 1px solid var(--axis); border-radius: 8px; padding: 20px; }
+dialog::backdrop { background: rgba(0,0,0,.4); }
+dialog h2 { font-size: 18px; overflow-wrap: anywhere; } dialog h3, .card h3 { font-size: 14px; margin: 0 0 4px; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 16px 0; }
+.facts b { display: block; font-size: 16px; font-weight: 600; }
 #empty { text-align: center; padding: 56px 16px; }
 #empty .row { justify-content: center; margin-top: 16px; }
 body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
@@ -89,6 +109,7 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
   <header class="row spread">
     <div><h1 id="name">Credit portfolio dashboard</h1><p class="muted" id="size"></p></div>
     <div class="row">
+      <button id="report" title="Saves the page as a file that opens in every browser" hidden>Save report</button>
       <button id="pick">Load csv files</button>
       <button id="demo">Load demo portfolio</button>
       <input type="file" id="files" multiple accept=".csv" hidden>
@@ -130,27 +151,110 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
         <section class="card">
           <div class="row spread">
             <h2>Loss distribution</h2>
-            <label class="check"><input type="checkbox" id="log" checked> Logarithmic</label>
+            <div class="row">
+              <label class="check">Show <select id="part">
+                <option value="histogram">All losses</option>
+                <option value="tail">Only the tail</option>
+              </select></label>
+              <label class="check"><input type="checkbox" id="log" checked> Logarithmic</label>
+            </div>
           </div>
-          <p class="muted">Share of the trials per loss interval. Negative losses are gains.</p>
+          <p class="muted" id="histogram-note"></p>
           <div id="histogram"></div>
           <p class="muted" id="beyond"></p>
           <details><summary>Show as table</summary><div class="scroll"><table id="histogram-table"></table></div></details>
         </section>
         <section class="card">
+          <h2>Tail at several levels</h2>
+          <p class="muted">The lines are 95% confidence intervals.</p>
+          <div class="two" style="align-items:center">
+            <div>
+              <div class="legend"><span>Value at risk</span><span class="second">Expected shortfall</span></div>
+              <div id="levels"></div>
+            </div>
+            <div class="clients-scroll"><table id="levels-table"></table></div>
+          </div>
+        </section>
+        <div class="two">
+          <section class="card">
+            <h2>Risk by factor</h2>
+            <div class="scroll" style="margin-top:8px"><table class="names" id="factors"></table></div>
+            <p class="muted" style="margin-top:8px">The expected shortfall is a baseline, the expected loss with all factors at their average, plus what the factors add in the worst trials,
+              plus losses of single clients and their risk groups that the factors do not explain. Move in the tail: average of the factor in the worst trials, in standard deviations.</p>
+          </section>
+          <section class="card">
+            <h2>Risk by risk group</h2>
+            <div class="scroll" style="margin-top:8px"><table class="names" id="groups"></table></div>
+            <p class="muted" id="groups-note" style="margin-top:8px"></p>
+          </section>
+        </div>
+        <section class="card">
           <div class="row spread">
             <h2>Top clients</h2>
+            <div class="row">
+            <button id="csv" title="All clients, or those that match the search">Download csv</button>
             <label class="check">Rank by <select id="rank">
               <option value="contribution">Risk contribution</option>
               <option value="incremental">Incremental VaR</option>
               <option value="expected_loss">Expected loss</option>
               <option value="value">Current value</option>
             </select></label>
+            </div>
           </div>
           <input type="search" id="search" maxlength="100" autocomplete="off" spellcheck="false" aria-label="Search all clients" placeholder="Search all clients, e.g. B00*7 or B?1">
           <p class="muted" id="found" role="status"></p>
           <div class="clients-scroll"><table class="clients" id="clients"></table></div>
           <p class="muted" id="clients-note" style="margin-top:8px"></p>
+        </section>
+        <section class="card">
+          <h2>Risk against size</h2>
+          <p class="muted">One dot per client, both axes are logarithmic. Clients above the dashed line have more risk than the average for their size.</p>
+          <div class="legend"><span>Client</span><span class="second">Most risk beyond the average for its size</span></div>
+          <div id="points"></div>
+          <p class="muted" id="points-note"></p>
+          <details><summary>Show as table</summary><div class="scroll"><table class="names" id="points-table"></table></div></details>
+        </section>
+        <section class="card" id="scenario">
+          <h2>What if</h2>
+          <p class="muted">Simulates the same trials again with other client sizes or under stress, and compares the results.</p>
+          <form id="scenario-form" style="margin-top:12px">
+            <div class="two">
+              <div>
+                <h3>Clients</h3>
+                <p class="muted" id="changes-note"></p>
+                <div class="scroll"><table class="names" id="changes"></table></div>
+              </div>
+              <div>
+                <h3>Stress</h3>
+                <div class="row">
+                  <label>Shocked risk factor <select id="factor"></select></label>
+                  <label title="Positive values are adverse">Standard deviations <input type="number" id="shock" min="-10" max="10" step="any" value="2"></label>
+                  <label>Ratings of all clients <select id="downgrade">
+                    <option value="0">Unchanged</option>
+                    <option value="1">1 class worse</option>
+                    <option value="2">2 classes worse</option>
+                    <option value="3">3 classes worse</option>
+                  </select></label>
+                </div>
+                <label class="check"><input type="checkbox" id="correlated" checked> Correlated factors move along</label>
+              </div>
+            </div>
+            <div class="row" style="align-items:center;margin-top:12px">
+              <button class="primary" id="compare" type="submit">Compare</button>
+              <span class="muted" id="compare-note"></span>
+            </div>
+          </form>
+          <div id="comparison" hidden>
+            <p id="comparison-title" style="margin:16px 0 8px"></p>
+            <div class="two" style="align-items:center">
+              <div class="clients-scroll"><table id="comparison-table"></table></div>
+              <div>
+                <div class="legend"><span>Now</span><span class="second">What if</span></div>
+                <div id="comparison-chart"></div>
+              </div>
+            </div>
+            <p class="muted" id="comparison-note" style="margin-top:8px"></p>
+          </div>
         </section>
       </div>
       <section class="card">
@@ -162,17 +266,23 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
     </div>
   </div>
 </main>
+<dialog id="client" aria-labelledby="client-name">
+  <div class="row spread"><h2 id="client-name"></h2><button id="client-close">Close</button></div>
+  <div id="client-body"></div>
+</dialog>
 <div id="tip" hidden></div>
 
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const FILES = ["correlation_matrix.csv", "borrower.csv", "risk_factors.csv", "transition_probabilities.csv", "exposures.csv", "valuations.csv"];
-const BUSY = ["running", "calibrating", "incremental", "refining"];
+const BUSY = ["running", "calibrating", "incremental", "refining", "scenario"];
 const Z95 = 1.959964;
 let state = null;      // last answer of the server
 let selected = null;   // number of trials chosen with the slider, null: latest
 let formFor = "";      // settings the form was filled with
+let client = null;     // id of the client in the dialog
+const changes = new Map(); // new sizes of clients in the scenario, by id
 let requests = 0;
 let answered = "";     // text of the last answer
 
@@ -185,6 +295,8 @@ const amountFormat = new Intl.NumberFormat("en-US", { notation: "compact", minim
 const amount = x => Math.abs(x) < 1e4 ? compact(x) : amountFormat.format(x);
 const percent = (x, digits = 3) => new Intl.NumberFormat("en-US", { style: "percent", maximumSignificantDigits: digits }).format(x);
 const shareFormat = new Intl.NumberFormat("en-US", { style: "percent", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const roughFormat = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 2 });
+const rough = x => roughFormat.format(x);
 const levelName = q => percent(q, 6);
 
 // Elements. All texts are set as text, never as html: names come from the input files
@@ -231,13 +343,16 @@ function hover(svg, key, show, leave) {
 }
 
 function drawHistogram(view, stats) {
-  const box = $("histogram"), { edges, mass, beyond, max } = view.histogram;
+  const box = $("histogram"), tail = $("part").value === "tail", { edges, mass, beyond, max } = tail ? view.tail : view.histogram;
+  $("histogram-note").textContent = tail ? `Share of the trials per loss interval, from the value at risk ${levelName(view.measures[0].level)} up to the largest loss.`
+    : "Share of the trials per loss interval. Negative losses are gains.";
   const W = Math.max(280, box.clientWidth), H = W > 480 ? 380 : 330, log = $("log").checked, m = { l: log ? 76 : 52, r: 12, t: 62, b: 42 };
   const x0 = edges[0], x1 = edges[edges.length - 1];
   const x = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
   const top = Math.max(...mass) || 1;
-  // The smallest visible share is one trial, or a millionth of the highest bar with weights
-  const floor = 10 ** Math.floor(Math.log10(Math.max(Math.min(...mass.filter(p => p > 0), top), top * 1e-6)));
+  // The smallest visible share is one trial, or a millionth of the highest bar with weights. It is
+  // above the floor, so that its bar is visible
+  const floor = 10 ** Math.floor(Math.log10(Math.max(Math.min(...mass.filter(p => p > 0), top), top * 1e-6) / 1.5));
   const ceil = log ? 10 ** Math.ceil(Math.log10(top)) : top * 1.05;
   const share = p => log ? (p > 0 ? Math.max(0, Math.log10(p / floor) / (Math.log10(ceil / floor) || 1)) : 0) : p / ceil;
   const y = p => H - m.b - share(p) * (H - m.t - m.b);
@@ -266,7 +381,8 @@ function drawHistogram(view, stats) {
   const q = levelName(state.settings.level);
   [[`Expected shortfall ${q}`, stats.es], [`VaR ${q}`, stats.var], ["Expected loss", stats.mean]].forEach(([name, v], i) => {
     if (v < x0 || v > x1) return;
-    const ly = 14 + 18 * i, right = x(v) > W * 0.55;
+    // The label of the VaR is on the left, away from the line of the expected shortfall
+    const ly = 14 + 18 * i, right = x(v) > W * 0.55 || i === 1 && x(v) > 190;
     svg.append(el("line", { class: "ref", x1: x(v), x2: x(v), y1: ly - 10, y2: H - m.b }),
       el("text", { x: x(v) + (right ? -6 : 6), y: ly, "text-anchor": right ? "end" : "start" }, `${name} ${amount(v)}`));
   });
@@ -338,6 +454,245 @@ function drawConvergence(measure, box, history, stats) {
   }, () => cross.setAttribute("visibility", "hidden"));
 }
 
+const base = (svg, W, H, m, label) => svg.append(el("line", { class: "axis", x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b }),
+  el("text", { x: (m.l + W - m.r) / 2, y: H - 4, "text-anchor": "middle" }, label));
+
+function drawLevels(view) {
+  const box = $("levels"), rows = view.measures, W = Math.max(260, box.clientWidth), m = { l: 60, r: 14, t: 4, b: 42 }, H = m.t + m.b + 44 * rows.length;
+  const es = s => [s.es - Z95 * s.es_error, s.es + Z95 * s.es_error];
+  // No line without both ends
+  const valueAtRisk = s => s.var_interval.includes(null) ? [s.var, s.var] : s.var_interval;
+  const values = rows.flatMap(s => [...es(s), ...valueAtRisk(s)]), pad = (Math.max(...values) - Math.min(...values)) * 0.04 || 1;
+  const lo = Math.min(...values) - pad, hi = Math.max(...values) + pad, x = v => m.l + (v - lo) / (hi - lo) * (W - m.l - m.r);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Value at risk and expected shortfall by level" });
+  for (const t of ticks(lo, hi, Math.max(2, Math.floor(W / 110)))) {
+    svg.append(el("line", { class: "grid", x1: x(t), x2: x(t), y1: m.t, y2: H - m.b }), el("text", { x: x(t), y: H - m.b + 18, "text-anchor": "middle" }, compact(t)));
+  }
+  base(svg, W, H, m, "Loss");
+  rows.forEach((s, i) => {
+    const y = m.t + 44 * i + 22;
+    svg.append(el("text", { x: m.l - 8, y: y + 4, "text-anchor": "end" }, levelName(s.level)));
+    [["", valueAtRisk(s), s.var, y - 7], ["second", es(s), s.es, y + 7]].forEach(([name, [a, b], v, y]) => svg.append(el("g", { class: name },
+      el("line", { class: "whisker", x1: x(a), x2: x(b), y1: y, y2: y }), el("circle", { class: "dot", cx: x(v), cy: y, r: 5 }))));
+  });
+  box.replaceChildren(svg);
+  const [, valueInterval, esInterval] = MEASURES;
+  hover(svg, "levels", e => {
+    const r = svg.getBoundingClientRect(), s = rows[Math.floor(((e.clientY - r.top) * H / r.height - m.t) / 44)];
+    if (!s) return hideTip();
+    showTip(e, `Level ${levelName(s.level)}`, [[amount(s.var), "value at risk"], [interval(valueInterval, s), "95% interval"], [amount(s.es), "expected shortfall"], [interval(esInterval, s), "95% interval"]]);
+  }, () => {});
+  table($("levels-table"), ["Level", "Value at risk", "95% interval", "Expected shortfall", "95% interval"],
+    rows.map(s => [levelName(s.level), amount(s.var), interval(valueInterval, s).replace("too few trials for an interval", "too few trials"), amount(s.es), interval(esInterval, s)]));
+}
+
+const nameLink = id => { const b = el("button", { class: "link", type: "button", title: `Details of ${id}` }, id); b.dataset.client = id; return b; };
+
+/** Table with a bar per row in the second column, as long as its risk */
+function drawBars(target, head, rows, risks) {
+  const top = Math.max(...risks, 0) || 1;
+  table(target, head, rows.map(([name, ...rest], i) => {
+    const bar = el("div");
+    bar.style.width = 100 * Math.max(0, risks[i]) / top + "%";
+    return [name, bar, ...rest];
+  }));
+  for (const tr of target.rows) { tr.cells[1].className = "plot"; tr.cells[0].title = tr.cells[0].textContent; }
+}
+
+function drawSources(view, stats) {
+  const share = x => stats.es > 0 ? shareFormat.format(x / stats.es) : "", s = view.sources;
+  if (s) {
+    const factors = s.factors.map((risk, k) => ({ name: `Factor ${k}`, risk, move: s.factor_mean[k] })).sort((a, b) => b.risk - a.risk);
+    const rows = [{ name: "Baseline", risk: s.baseline }, { name: "All factors", risk: s.factors.reduce((a, b) => a + b, 0) }, { name: "Single clients", risk: s.specific }, ...factors];
+    drawBars($("factors"), ["Source", "", "Risk", "Share of risk", "Move in the tail"], rows.map(r => [r.name, amount(r.risk), share(r.risk), r.move === undefined ? "" : `${r.move < 0 ? "−" : "+"}${Math.abs(r.move).toFixed(2)} σ`]), rows.map(r => r.risk));
+  } else $("factors").replaceChildren();
+  const total = state.portfolio.risk_groups, value = state.portfolio.value;
+  drawBars($("groups"), ["Risk group", "", "Risk", "Share of risk", "Share of value", "Clients"],
+    view.groups.map(g => [g.id, amount(g.contribution), share(g.contribution), value > 0 ? shareFormat.format(g.value / value) : "", full.format(g.clients)]), view.groups.map(g => g.contribution));
+  $("groups-note").textContent = "Sum of the risk contributions of the clients in the group. A share of risk far above the share of value marks a concentration."
+    + (total > view.groups.length ? ` The first ${full.format(view.groups.length)} of ${full.format(total)} groups.` : "");
+}
+
+function drawPoints(view, stats) {
+  const box = $("points"), { ids, contribution, value } = view.points, average = stats.es / state.portfolio.value;
+  const all = ids.map((id, i) => ({ id, risk: contribution[i], value: value[i], excess: contribution[i] - value[i] * average }));
+  const least = Math.max(...contribution, 0) * 1e-5, shown = all.filter(p => p.risk > least && p.value > 0);
+  const missing = state.portfolio.borrowers - shown.length;
+  $("points-note").textContent = missing ? `${full.format(missing)} clients with little or no risk contribution, or without value, are not shown.` : "";
+  if (!shown.length || !(average > 0)) return box.replaceChildren(el("p", { class: "muted" }, "No client has a risk contribution yet."));
+  const range = v => { const lo = Math.log10(Math.min(...v)), hi = Math.log10(Math.max(...v)), pad = (hi - lo) * 0.04 || 0.2; return [lo - pad, hi + pad]; };
+  const [x0, x1] = range(shown.map(p => p.value)), [y0, y1] = range(shown.map(p => p.risk));
+  const W = Math.max(280, box.clientWidth), H = W > 480 ? 420 : 340, m = { l: 64, r: 14, t: 24, b: 42 };
+  const X = l => m.l + (l - x0) / (x1 - x0) * (W - m.l - m.r), Y = l => H - m.b - (l - y0) / (y1 - y0) * (H - m.t - m.b);
+  const x = p => X(Math.log10(p.value)), y = p => Y(Math.log10(p.risk));
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Risk contribution against current value of the clients" });
+  const logTicks = (lo, hi) => {
+    const out = [], steps = hi - lo > 2.5 ? [1] : [1, 2, 5];
+    for (let k = Math.floor(lo); k <= hi; k++) for (const s of steps) { const l = k + Math.log10(s); if (l >= lo && l <= hi) out.push(l); }
+    return out;
+  };
+  for (const t of logTicks(y0, y1)) svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t) }), el("text", { x: m.l - 8, y: Y(t) + 4, "text-anchor": "end" }, compact(10 ** t)));
+  for (const t of logTicks(x0, x1)) svg.append(el("text", { x: X(t), y: H - m.b + 18, "text-anchor": "middle" }, compact(10 ** t)));
+  base(svg, W, H, m, "Current value");
+  svg.append(el("path", { class: "points", d: shown.map(p => `M${x(p).toFixed(1)},${y(p).toFixed(1)}h0`).join("") }));
+  // The part of the line `risk = average * value` inside of the chart
+  const a = Math.log10(average), from = Math.max(x0, y0 - a), to = Math.min(x1, y1 - a);
+  if (from < to) svg.append(el("line", { class: "ref", x1: X(from), x2: X(to), y1: Y(from + a), y2: Y(to + a) }));
+  const most = shown.filter(p => p.excess > 0).sort((p, q) => q.excess - p.excess), taken = [];
+  for (const p of most.slice(0, 5)) {
+    svg.append(el("circle", { class: "dot second", cx: x(p), cy: y(p), r: 5.5 }));
+    // No labels on top of each other, the tooltip has all names
+    if (taken.some(q => Math.abs(y(p) - y(q)) < 28 && Math.abs(x(p) - x(q)) < 140)) continue;
+    taken.push(p);
+    svg.append(el("text", { class: "name", x: Math.min(Math.max(x(p), 70), W - 70), y: y(p) - 11, "text-anchor": "middle" }, p.id.length > 20 ? p.id.slice(0, 19) + "…" : p.id));
+  }
+  const mark = el("circle", { r: 7, fill: "none", stroke: "var(--ink)", "stroke-width": 2, visibility: "hidden" });
+  svg.append(mark);
+  box.replaceChildren(svg);
+  const nearest = e => {
+    const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) * W / r.width, py = (e.clientY - r.top) * H / r.height;
+    const distance = p => Math.hypot(x(p) - px, y(p) - py), p = shown.reduce((a, b) => distance(b) < distance(a) ? b : a);
+    return distance(p) < 24 ? p : null;
+  };
+  const leave = () => { mark.setAttribute("visibility", "hidden"); svg.style.cursor = ""; };
+  hover(svg, "points", e => {
+    const p = nearest(e);
+    if (!p) { leave(); return hideTip(); }
+    mark.setAttribute("cx", x(p)); mark.setAttribute("cy", y(p)); mark.setAttribute("visibility", "visible");
+    svg.style.cursor = "pointer";
+    showTip(e, p.id, [[amount(p.risk), "risk contribution"], [amount(p.value), "current value"], [`${compact(Number((p.risk / p.value / average).toPrecision(2)))} times`, "the average risk for its size"]]);
+  }, leave);
+  svg.addEventListener("click", e => { const p = nearest(e); if (p) openClient(p.id); });
+  if ($("points-table").closest("details").open) {
+    table($("points-table"), ["Client", "Current value", "Risk contribution", "Beyond the average", "Times the average"],
+      most.slice(0, 50).map(p => [nameLink(p.id), amount(p.value), amount(p.risk), amount(p.excess), compact(Number((p.risk / p.value / average).toPrecision(3)))]));
+  }
+}
+
+function drawClient(c) {
+  const dialog = $("client");
+  if (!client || !c) { if (dialog.open) dialog.close(); return; }
+  $("client-name").textContent = c.id;
+  const fact = (name, value, note = "") => el("div", {}, el("span", { class: "muted" }, name), el("b", {}, value), el("span", { class: "muted" }, note));
+  const last = c.ratings.length - 1, risk = x => x === null ? "" : amount(x), stats = state.history.find(s => s.trials === state.view.trials);
+  const facts = el("div", { class: "facts" },
+    fact("Risk contribution", amount(c.contribution), stats.es > 0 ? `${shareFormat.format(c.contribution / stats.es)} of the risk, number ${full.format(c.position)}` : ""),
+    fact("Incremental VaR", c.incremental === null ? "not yet known" : amount(c.incremental), c.incremental_error === null ? "" : `± ${rough(Z95 * c.incremental_error)}`),
+    fact("Current value", amount(c.value), c.exposures > 1 ? `${full.format(c.exposures)} exposures` : "1 exposure"),
+    fact("Expected loss", amount(c.expected_loss)),
+    fact("Systematic risk", percent(c.r2), "of its asset value (r2)"),
+    fact("Rating", String(c.rating), `of 0 to ${last}, ${last} is default`),
+    fact("Risk group", c.risk_group, c.group_clients > 1 ? `${full.format(c.group_clients)} clients` : "no other clients"));
+  const drivers = el("table"), ratings = el("table");
+  table(drivers, ["Source", "Weight", "Risk contribution"], [["Baseline", "", risk(c.baseline)], ...c.factors.map(f => [`Factor ${f.factor}`, compact(f.weight), risk(f.risk)]),
+    ["Client itself and its group", "", risk(c.specific)]]);
+  table(ratings, ["New rating", "Probability", "Loss"], c.ratings.map((r, i) => [`${i}${i === c.rating ? " (now)" : i === last ? " (default)" : ""}`, percent(r.probability), amount(r.loss)]));
+  const chart = el("div"), size = percent => () => { changes.set(c.id, percent); client = null; dialog.close(); draw(); $("scenario").scrollIntoView({ behavior: "smooth" }); };
+  const remove = el("button", { type: "button" }, "What if it is removed"), halve = el("button", { type: "button" }, "What if it is half as large");
+  remove.onclick = size(0); halve.onclick = size(50);
+  $("client-body").replaceChildren(facts, el("div", { class: "two" }, el("section", {}, el("h3", {}, "Where its risk comes from"), drivers), el("section", {}, el("h3", {}, "Possible new ratings"), ratings)),
+    el("h3", { style: "margin-top:16px" }, c.worst ? `Its loss in the ${c.worst.client.length} worst trials for the portfolio` : ""), chart, el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
+  if (!dialog.open) dialog.showModal();
+  if (c.worst) drawWorst(chart, c.worst);
+}
+
+function drawWorst(box, { portfolio, client }) {
+  const W = Math.max(260, box.clientWidth), H = 190, m = { l: 64, r: 8, t: 10, b: 24 }, n = client.length;
+  let lo = Math.min(0, ...client), hi = Math.max(0, ...client);
+  if (lo === hi) hi = 1;
+  const step = (W - m.l - m.r) / n, y = v => H - m.b - (v - lo) / (hi - lo) * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Loss of the client in the worst trials" });
+  for (const t of ticks(lo, hi, 4)) svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }), el("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, compact(t)));
+  const bars = client.map((v, i) => {
+    const h = Math.abs(y(v) - y(0)), w = Math.max(1, Math.min(24, step - 2)), bar = el("rect", { class: "bar", x: m.l + step * i + (step - w) / 2, width: w, y: Math.min(y(v), y(0)), height: h, rx: Math.min(2, h / 2) });
+    svg.append(bar);
+    return bar;
+  });
+  svg.append(el("line", { class: "axis", x1: m.l, x2: W - m.r, y1: y(0), y2: y(0) }),
+    el("text", { x: m.l, y: H - 4 }, "Worst trial"), el("text", { x: W - m.r, y: H - 4, "text-anchor": "end" }, `Number ${n}`));
+  box.replaceChildren(svg);
+  hover(svg, "worst", e => {
+    const r = svg.getBoundingClientRect(), i = Math.floor(((e.clientX - r.left) * W / r.width - m.l) / step);
+    bars.forEach((b, k) => b.classList.toggle("hover", k === i));
+    if (i < 0 || i >= n) return hideTip();
+    showTip(e, i ? `Worst trial number ${i + 1}` : "Worst trial", [[amount(client[i]), "loss of the client"], [amount(portfolio[i]), "loss of the portfolio"]]);
+  }, () => bars.forEach(b => b.classList.remove("hover")));
+}
+
+// Scenarios
+
+function drawChanges() {
+  // Not while a size is edited
+  if (!$("changes").contains(document.activeElement) || document.activeElement.type !== "number") {
+    table($("changes"), changes.size ? ["Client", "New size", ""] : [], [...changes].map(([id, percent]) => {
+      const size = el("input", { type: "number", min: 0, max: 10000, step: "any", required: "", value: percent, "aria-label": `New size of ${id} in percent` });
+      size.oninput = () => changes.set(id, Number(size.value));
+      const undo = el("button", { type: "button", class: "link", "aria-label": `Keep ${id} as it is` }, "Undo");
+      undo.onclick = () => { changes.delete(id); draw(); };
+      return [nameLink(id), el("span", {}, size, " %"), undo];
+    }));
+  }
+  $("changes-note").textContent = changes.size ? "0% removes the client." : "Tick clients in the table above to remove or resize them here.";
+  const factors = state.portfolio.risk_factors;
+  if ($("factor").options.length !== factors + 2) {
+    $("factor").replaceChildren(el("option", { value: "none" }, "None"), el("option", { value: "all" }, "All factors"),
+      ...Array.from({ length: factors }, (_, k) => el("option", { value: k }, `Factor ${k}`)));
+  }
+  const factor = $("factor").value;
+  $("shock").disabled = factor === "none";
+  $("correlated").disabled = factor === "none" || factor === "all";
+  const busy = BUSY.includes(state.status), nothing = !changes.size && factor === "none" && $("downgrade").value === "0";
+  $("compare").disabled = busy || nothing || !state.view;
+  $("compare-note").textContent = busy ? (state.status === "scenario" ? "Simulating" : "Possible when the simulation is finished or paused") : nothing ? "Change a client or choose a stress first" : "";
+}
+
+function scenarioName({ clients, factor, shock, correlated, downgrade }) {
+  const parts = Object.entries(clients), size = s => s === 0 ? "removed" : `at ${percent(s, 4)} of its size`;
+  const out = parts.length > 4 ? [`${full.format(parts.length)} clients changed`] : parts.map(([id, s]) => `${id} ${size(s)}`);
+  if (shock) out.push(`${factor === null ? "all factors" : `factor ${factor}`} shocked by ${compact(shock)} standard deviations${factor === null ? "" : correlated ? " with correlated factors" : " alone"}`);
+  if (downgrade) out.push(`ratings ${downgrade} ${downgrade === 1 ? "class" : "classes"} worse`);
+  return out.join(", ");
+}
+
+function drawComparison() {
+  const s = state.scenario;
+  $("comparison").hidden = !s;
+  if (!s) return;
+  const q = levelName(s.level), { before, after, errors } = s, name = scenarioName(s.changes);
+  $("comparison-title").textContent = `${name[0].toUpperCase()}${name.slice(1)}, ${full.format(s.trials)} trials`;
+  const signed = x => x === 0 ? "0" : (x > 0 ? "+" : "−") + amount(Math.abs(x));
+  const rows = [["es", `Expected shortfall ${q}`], ["var", `Value at risk ${q}`], ["std_dev", "Standard deviation"], ["expected_loss", "Expected loss (exact)"], ["value", "Current value"]];
+  table($("comparison-table"), ["", "Now", "What if", "Change", "± 95%"], rows.map(([k, title]) => {
+    const change = after[k] - before[k];
+    return [title, amount(before[k]), amount(after[k]), `${signed(change)}${before[k] > 0 ? ` (${change < 0 ? "−" : "+"}${percent(Math.abs(change / before[k]))})` : ""}`,
+      k in errors ? (errors[k] === null ? "too few trials" : rough(Z95 * errors[k])) : ""];
+  }));
+  $("comparison-note").textContent = "Both use the same random numbers, so the change is more certain than each of the results."
+    + (s.changes.shock ? " A shock moves the average of the factor and keeps its randomness." : "")
+    + (s.changes.downgrade ? " Downgraded clients get the average transition probabilities of the clients in the worse class. Losses count from today's value." : "");
+
+  const box = $("comparison-chart"), { edges, mass_before, mass_after } = s, W = Math.max(280, box.clientWidth), H = 300, m = { l: 68, r: 12, t: 8, b: 42 };
+  const x0 = edges[0], x1 = edges[edges.length - 1], x = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+  const seen = [...mass_before, ...mass_after].filter(p => p > 0), hi = Math.ceil(Math.log10(Math.max(...seen))), lo = Math.max(hi - 6, Math.floor(Math.log10(Math.min(...seen))));
+  const y = p => H - m.b - (p > 0 ? Math.max(0, (Math.log10(p) - lo) / (hi - lo || 1)) : 0) * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Loss distribution now and in the scenario" });
+  for (let k = lo; k <= hi; k++) svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(10 ** k), y2: y(10 ** k) }), el("text", { x: m.l - 8, y: y(10 ** k) + 4, "text-anchor": "end" }, percent(10 ** k)));
+  for (const t of ticks(x0, x1, Math.max(3, Math.floor(W / 95)))) svg.append(el("text", { x: x(t), y: H - m.b + 18, "text-anchor": "middle" }, compact(t)));
+  const outline = mass => `M${x(x0)},${y(0)}` + mass.map((p, i) => `V${y(p)}H${x(edges[i + 1])}`).join("") + `V${y(0)}`;
+  svg.append(el("path", { class: "line", d: outline(mass_before) }), el("path", { class: "line second", d: outline(mass_after) }));
+  base(svg, W, H, m, "Loss");
+  const cross = el("line", { class: "cross", y1: m.t, y2: H - m.b, visibility: "hidden" });
+  svg.append(cross);
+  box.replaceChildren(svg);
+  hover(svg, "comparison", e => {
+    const r = svg.getBoundingClientRect(), i = Math.floor(((e.clientX - r.left) * W / r.width - m.l) / (W - m.l - m.r) * mass_before.length);
+    if (i < 0 || i >= mass_before.length) { cross.setAttribute("visibility", "hidden"); return hideTip(); }
+    const center = x((edges[i] + edges[i + 1]) / 2);
+    cross.setAttribute("x1", center); cross.setAttribute("x2", center); cross.setAttribute("visibility", "visible");
+    showTip(e, `Loss ${compact(edges[i])} to ${compact(edges[i + 1])}`, [[percent(mass_before[i]), "of the trials now"], [percent(mass_after[i]), "in the scenario"]]);
+  }, () => cross.setAttribute("visibility", "hidden"));
+}
+
 // Page
 
 function drawTiles(stats) {
@@ -354,18 +709,24 @@ function drawTiles(stats) {
 function drawClients(view, stats) {
   const rank = $("rank").value, columns = [["contribution", "Risk contribution"], ["incremental", "Incremental VaR"], ["expected_loss", "Expected loss"], ["value", "Current value"]];
   const top = Math.max(...view.clients.map(c => c[rank]), 0) || 1;
-  const head = ["#", "Client", "", ...columns.map(c => c[1]), "Share of risk"];
+  const head = ["#", "Client", "", ...columns.map(c => c[1]), "Share of risk", "What if"];
+  const cell = (c, k) => c[k] === null ? "" : k !== "incremental" || c.incremental_error === null ? amount(c[k])
+    : el("span", {}, amount(c[k]), el("span", { class: "muted" }, ` ± ${rough(Z95 * c.incremental_error)}`));
   table($("clients"), head, view.clients.map(c => {
     const bar = el("div");
     bar.style.width = 100 * Math.max(0, c[rank]) / top + "%";
-    return [full.format(c.position), c.id, bar, ...columns.map(([k]) => c[k] === null ? "" : amount(c[k])), stats.es > 0 ? shareFormat.format(c.contribution / stats.es) : ""];
+    const tick = el("input", { type: "checkbox", "aria-label": `Change ${c.id} in the scenario` });
+    tick.checked = changes.has(c.id);
+    tick.onchange = () => { if (tick.checked) changes.set(c.id, 0); else changes.delete(c.id); drawChanges(); };
+    return [full.format(c.position), nameLink(c.id), bar, ...columns.map(([k]) => cell(c, k)), stats.es > 0 ? shareFormat.format(c.contribution / stats.es) : "", tick];
   }));
   for (const tr of $("clients").rows) tr.cells[2].className = "plot";
   for (const tr of $("clients").tBodies[0].rows) tr.cells[1].title = tr.cells[1].textContent;
   $("clients-note").textContent = `Risk contribution: average loss of the client in the worst ${percent(1 - state.settings.level)} of the trials. All clients add up to the expected shortfall.`
     + (view.final ? "" : " These are preliminary estimates.")
     + " Incremental VaR: value at risk of the portfolio minus the one without the client"
-    + (view.incremental_trials && view.incremental_trials !== view.trials ? `, here after ${full.format(view.incremental_trials)} trials.` : ".");
+    + (view.details_trials && view.details_trials !== view.trials ? `, here after ${full.format(view.details_trials)} trials,` : ",")
+    + " with its 95% range due to the limited number of trials. If the range includes 0, more trials are needed to tell if the client adds to the VaR.";
   const total = state.portfolio.borrowers, searching = $("search").value.trim() !== "";
   $("found").textContent = !searching ? `The first ${full.format(view.clients.length)} of ${full.format(total)} clients`
     : !view.found ? "No client matches. * stands for any characters, ? for a single one."
@@ -386,18 +747,19 @@ function draw() {
 
   const last = history[history.length - 1];
   $("progress").hidden = !last && !busy;
-  $("results").hidden = !view;
+  $("results").hidden = $("report").hidden = !view;
   const done = last ? last.trials : 0;
-  $("bar").value = ["refining", "incremental"].includes(status) ? state.refined : done / settings.trials;
+  $("bar").value = ["refining", "incremental", "scenario"].includes(status) ? state.refined : done / settings.trials;
   $("status").textContent = {
     calibrating: "Preparing importance sampling",
     running: `Simulating: ${full.format(done)} of ${full.format(settings.trials)} trials` + (last ? `, ${compact(done / last.seconds)} per second` : ""),
     incremental: `${full.format(done)} trials simulated. Computing the incremental VaR of every client`,
+    scenario: "Simulating the scenario",
     refining: `${full.format(done)} trials simulated. Computing the final risk contributions`,
     paused: `Paused after ${full.format(done)} of ${full.format(settings.trials)} trials`,
     done: `Finished: ${full.format(done)} trials`,
   }[status] || "";
-  if (!view) return;
+  if (!view) return drawClient(null);
 
   const index = history.findIndex(s => s.trials === view.trials), stats = history[index];
   $("slider").max = history.length - 1;
@@ -407,7 +769,13 @@ function draw() {
   $("shown").textContent = `Results below: ${full.format(view.trials)} trials`;
   drawTiles(stats);
   drawHistogram(view, stats);
+  drawLevels(view);
+  drawSources(view, stats);
   drawClients(view, stats);
+  drawPoints(view, stats);
+  drawChanges();
+  drawComparison();
+  drawClient(view.client);
   const boxes = $("convergence");
   if (!boxes.children.length) MEASURES.forEach(() => boxes.append(el("div", { style: "min-width:0" }, el("p"), el("div"))));
   MEASURES.forEach((measure, i) => {
@@ -440,7 +808,7 @@ function mainAction() {
 }
 function updateButtons() {
   const action = mainAction();
-  $("main").textContent = { pause: "Pause", resume: state.status === "done" ? "Add trials" : "Continue", start: "Start" }[action];
+  $("main").textContent = { pause: state.status === "scenario" ? "Stop" : "Pause", resume: state.status === "done" ? "Add trials" : "Continue", start: "Start" }[action];
   $("restart").hidden = action !== "resume";
 }
 
@@ -466,6 +834,7 @@ async function refresh() {
   const id = ++requests, query = new URLSearchParams({ rank: $("rank").value });
   if (selected !== null) query.set("trials", selected);
   if ($("search").value.trim()) query.set("search", $("search").value);
+  if (client !== null) query.set("client", client);
   let answer;
   try {
     answer = await (await fetch(`/api/state?${query}`)).text();
@@ -493,8 +862,35 @@ async function start() { selected = null; await send("start", form()); }
 
 async function load(data) {
   $("size").textContent = "Loading";
+  changes.clear();
   selected = null;
   if (await send("load", data)) await start();
+}
+
+function openClient(id) { client = id; hideTip(); refresh(); }
+
+function save(name, url) { el("a", { href: url, download: name }).click(); }
+const fileName = suffix => `${state.portfolio.name.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "portfolio"}-${suffix}`;
+
+/** The page as it is now, without everything that needs the server */
+function report() {
+  const page = document.documentElement.cloneNode(true), get = id => page.querySelector(`#${id}`), s = state.settings;
+  get("histogram-note").closest(".card").querySelector(".row .row").remove();
+  get("rank").closest(".row").replaceWith(el("span", { class: "muted" }, `Ranked by ${$("rank").selectedOptions[0].text.replace(/^[A-Z](?=[a-z])/, c => c.toLowerCase())}`));
+  if ($("search").value.trim()) get("found").textContent = `Search for "${$("search").value.trim()}": ${$("found").textContent}`;
+  if (state.scenario) get("scenario-form").remove(); else get("scenario").remove();
+  [...get("groups").tBodies[0].rows].slice(15).forEach(tr => tr.remove());
+  get("groups-note").textContent = $("groups-note").textContent.replace(/The first \S+ of/, "The first 15 of");
+  // The column with the ticks
+  for (const tr of page.querySelectorAll("#clients tr")) tr.lastElementChild.remove();
+  page.querySelectorAll("details:not([open]), script, dialog, #tip, #controls, #progress, #empty, #error, #search, header .row, link").forEach(e => e.remove());
+  page.querySelectorAll("button.link").forEach(e => e.replaceWith(e.textContent));
+  get("size").after(el("p", { class: "muted" }, `${full.format(state.view.trials)} trials, level ${levelName(s.level)}, seed ${s.seed}${s.importance_sampling ? ", importance sampling" : ""}. Saved ${new Date().toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" })}`));
+  page.querySelector("title").textContent = `${state.portfolio.name}: credit portfolio report`;
+  page.querySelector("style").append(".scroll, .clients-scroll { max-height: none; } .clients td:last-child, .clients th:last-child { text-align: right; }");
+  const url = URL.createObjectURL(new Blob([`<!DOCTYPE html>\n${page.outerHTML}`], { type: "text/html" }));
+  save(fileName("report.html"), url);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 async function loadFiles(files) {
@@ -551,7 +947,29 @@ $("slider").oninput = () => {
 $("latest").onclick = () => { selected = null; refresh(); };
 $("rank").onchange = refresh;
 $("search").oninput = refresh;
-$("log").onchange = draw;
+$("log").onchange = $("part").onchange = draw;
+$("report").onclick = report;
+$("csv").onclick = () => {
+  const query = new URLSearchParams({ rank: $("rank").value, search: $("search").value });
+  if (selected !== null) query.set("trials", selected);
+  save(fileName("clients.csv"), `/api/clients.csv?${query}`);
+};
+document.addEventListener("click", e => { const link = e.target.closest?.("[data-client]"); if (link) openClient(link.dataset.client); });
+$("client-close").onclick = () => $("client").close();
+$("client").onclick = e => { if (e.target === $("client")) $("client").close(); };
+$("client").onclose = () => { client = null; hideTip(); };
+$("scenario-form").oninput = drawChanges;
+$("scenario-form").onsubmit = e => {
+  e.preventDefault();
+  const factor = $("factor").value;
+  send("scenario", {
+    clients: Object.fromEntries([...changes].map(([id, percent]) => [id, percent / 100])),
+    factor: ["none", "all"].includes(factor) ? null : Number(factor),
+    shock: factor === "none" ? 0 : Number($("shock").value),
+    correlated: $("correlated").checked,
+    downgrade: Number($("downgrade").value),
+  });
+};
 document.querySelectorAll("details").forEach(d => d.ontoggle = draw);
 addEventListener("resize", () => { if (state) draw(); });
 poll();

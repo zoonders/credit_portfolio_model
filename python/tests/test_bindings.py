@@ -171,6 +171,62 @@ def test_incremental_value_at_risk(sample):
     assert alone.incremental_value_at_risk(0.99) == [alone.value_at_risk(0.99)] == [60.0]
 
 
+def test_borrower_and_risk_groups(sample):
+    _, borrowers = sample_input()
+    for b in borrowers:
+        copy = sample.borrower(b.id)
+        assert (copy.id, copy.risk_group, copy.rating, copy.r2, copy.eps) == (b.id, b.risk_group, b.rating, b.r2, b.eps)
+        assert copy.risk_factors == {k: w for k, w in b.risk_factors.items() if w}
+        np.testing.assert_array_equal(copy.transition_probabilities, b.transition_probabilities)
+        np.testing.assert_array_equal(copy.valuations, b.valuations)
+        assert sample.borrower_risk_group[sample.borrower_ids.index(b.id)] == b.risk_group
+    # The copies build the same portfolio
+    again = cpm.Portfolio(sample.correlation, [sample.borrower(b) for b in sample.borrower_ids])
+    np.testing.assert_array_equal(again.simulate(2_000).losses, sample.simulate(2_000).losses)
+    assert again.borrower_risk_group == sample.borrower_risk_group
+    with pytest.raises(ValueError, match="unknown borrower X"):
+        sample.borrower("X")
+
+
+def test_scenario(sample):
+    # Removing a borrower is the same as subtracting its losses
+    sim = sample.simulate(5_000, chunk_size=1_000, seed=4)
+    first = sample.borrower_ids[0]
+    without = sample.scenario(scale={first: 0}).simulate(5_000, chunk_size=1_000, seed=4)
+    losses = sim.trial_losses(np.arange(5_000))
+    assert losses.shape == (5_000, sample.num_borrowers)
+    np.testing.assert_allclose(losses.sum(axis=1), sim.losses, atol=1e-6)
+    np.testing.assert_allclose(without.losses, sim.losses - losses[:, 0], atol=1e-6)
+    # An adverse shock or a downgrade makes it worse, a shift back undoes a shock
+    shocked = sample.scenario(factor_shift=[1.0] * 3)
+    assert shocked.expected_loss > sample.expected_loss
+    assert shocked.scenario(factor_shift=[-1.0] * 3).expected_loss == pytest.approx(sample.expected_loss)
+    assert sample.scenario(downgrade=1).expected_loss > sample.expected_loss
+    np.testing.assert_array_equal(shocked.borrower_value, sample.borrower_value)
+
+    for arguments, message in (
+        ({"scale": {"X": 1}}, "unknown borrower X"),
+        ({"scale": {first: -1}}, "not negative"),
+        ({"factor_shift": [1.0]}, "3 risk factors"),
+        ({"factor_shift": [float("nan")] * 3}, "finite"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            sample.scenario(**arguments)
+    for trial in (-1, 5_000):
+        with pytest.raises(ValueError, match="not one of"):
+            sim.trial_losses([trial])
+
+
+def test_factor_contributions(sample):
+    sim = sample.simulate(100_000, seed=1)
+    split, baseline, mean = sim.factor_contributions(0.99)
+    assert (split.shape, baseline.shape, mean.shape) == ((12, 3), (12,), (3,))
+    assert (mean > 0).all() and (split.sum(axis=0) > 0).all()
+    assert baseline.sum() + split.sum() < sim.expected_shortfall(0.99)
+    with pytest.raises(ValueError, match="max_trials"):
+        sim.factor_contributions(0.99, max_trials=0)
+
+
 def test_incremental_value_at_risk_can_be_stopped():
     sim = cpm.Portfolio.synthetic().simulate(300_000)
     shares = []
