@@ -2,7 +2,8 @@
 
     python -m credit_portfolio_model.dashboard ../data/sample
 
-The simulation runs in batches of growing size. After every batch the page shows the loss
+The simulation runs in batches of growing size, so that the updates of the page do not slow it down
+when there are many trials. After every batch the page shows the loss
 distribution, the risk measures and the clients with the largest risk contributions of all trials
 so far, so it is visible how the results settle with the number of trials. The trials are the same
 as those of `Portfolio.simulate` with the same seed and chunk size, whatever the batches are.
@@ -61,9 +62,14 @@ MAX_FOUND = 200
 """Most clients listed by a search"""
 BINS = 60
 BATCH_SECONDS = 0.4
-"""Longest time between two updates the batch size aims at"""
+"""Longest time to simulate between two updates, as long as the updates are fast"""
 GROWTH = 0.1
-"""Size of a batch relative to the trials so far"""
+"""Size of a batch relative to the trials so far, as long as the updates are fast"""
+UPDATE_RATIO = 4
+"""An update takes longer the more trials there are, as it sorts all of them. The batches grow so that
+the simulation takes at least this many times as long as the updates"""
+MAX_GROWTH = 0.25
+"""Limit of the size of these larger batches relative to the trials so far"""
 DETAILS_GROWTH = 4
 """The incremental value at risk and the worst trials are updated when the trials grew by this factor, and at the end"""
 LEVELS = (0.95, 0.99, 0.995, 0.999, 0.9997)
@@ -232,6 +238,18 @@ def client_filter(search: str) -> re.Pattern[str] | None:
     return re.compile(rf"(?:{pattern})\Z", re.IGNORECASE | re.DOTALL)
 
 
+def batch_size(trials: int, rate: float, update_seconds: float) -> int:
+    """Trials to simulate until the next update, full chunks.
+
+    `trials` are simulated so far, at up to `rate` trials per second without the updates. The last
+    update took `update_seconds`.
+    """
+    size = min(max(4 * CHUNK_SIZE, GROWTH * trials) if trials else CHUNK_SIZE, rate * BATCH_SECONDS)
+    if trials:
+        size = max(size, min(MAX_GROWTH * trials, rate * UPDATE_RATIO * update_seconds))
+    return max(1, int(size) // CHUNK_SIZE) * CHUNK_SIZE
+
+
 class Session:
     """A portfolio and its simulation in a background thread"""
 
@@ -324,7 +342,7 @@ class Session:
             self._thread.start()
 
     def pause(self) -> None:
-        """Stop after the current batch"""
+        """Stop as soon as the trials simulated since the last update are evaluated"""
         with self._command:
             self._halt()
 
@@ -361,21 +379,35 @@ class Session:
             self.status = "calibrating"
             self._shift = pf.calibrate_shift(cfg.level, pilot_trials=20_000, chunk_size=CHUNK_SIZE, seed=cfg.seed)
             self.status = "running"
-        rate = math.inf
+        # The highest rates so far, without the time per update that grows with the trials so far. If
+        # the batches followed a rate that includes it, they would get smaller and smaller.
+        # `rate` includes the contributions of the new trials, `step_rate` is only the simulation.
+        rate = step_rate = update_seconds = 0.0
         while (n := self._sim.num_trials if self._sim else 0) < cfg.trials:
             if self._stop.is_set():
                 return False
             start = time.perf_counter()
-            chunks = max(1, int(min(max(4 * CHUNK_SIZE, GROWTH * n) if n else CHUNK_SIZE, rate * BATCH_SECONDS)) // CHUNK_SIZE)
-            batch = min(chunks * CHUNK_SIZE, cfg.trials - n)
-            if self._sim is None:
-                sim = pf.simulate(batch, chunk_size=CHUNK_SIZE, seed=cfg.seed, shift=self._shift)
-            else:
-                sim = self._sim.extend(batch)
+            end = min(n + (batch_size(n, rate, update_seconds) if rate else CHUNK_SIZE), cfg.trials)
+            sim = self._sim
+            # Large batches in several steps, to stop soon when paused
+            while (done := sim.num_trials if sim else 0) < end and not (done > n and self._stop.is_set()):
+                step_start = time.perf_counter()
+                step = min(max(1, int(step_rate * BATCH_SECONDS) // CHUNK_SIZE) * CHUNK_SIZE, end - done)
+                if sim is None:
+                    sim = pf.simulate(step, chunk_size=CHUNK_SIZE, seed=cfg.seed, shift=self._shift)
+                else:
+                    sim = sim.extend(step)
+                step_rate = max(step_rate, step / (time.perf_counter() - step_start))
+            assert sim is not None
+            simulated = time.perf_counter()
+            es = sim.expected_shortfall(cfg.level)  # the first measure sorts the trials
+            measured = time.perf_counter()
             # Every batch uses the value at risk known at the time, `_refine` corrects this
             tail, migrations = sim.tail_migrations(cfg.level, first_trial=n)
             tail, migrations = self._tail + tail, self._migrations + migrations
-            es, total = sim.expected_shortfall(cfg.level), tail.sum()
+            contributed = time.perf_counter()
+            rate = max(rate, (sim.num_trials - n) / (simulated - start + contributed - measured))
+            total = tail.sum()
             scale = es / total if es > 0 and total > 0 else 1 / ((1 - cfg.level) * sim.num_trials)
             seconds = self._seconds + time.perf_counter() - start
             snapshot = Snapshot.of(sim, cfg.level, seconds, tail * scale)
@@ -386,7 +418,7 @@ class Session:
                 self.history.append(snapshot)
                 if len(self.history) > MAX_SNAPSHOTS:
                     self.history = self.history[:-1:2] + self.history[-1:]
-            rate = batch / (time.perf_counter() - start)
+            update_seconds = measured - simulated + time.perf_counter() - contributed
             if not self._update_details(final=False):
                 return False
         return True
