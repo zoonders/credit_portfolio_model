@@ -128,7 +128,8 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
 ```
 
 * The simulation runs in batches. After every batch the page updates and adds a point to the charts of the results by
-  number of trials, with their 95% confidence intervals. The slider goes back to the results after fewer trials
+  number of trials, with their 95% confidence intervals. An update takes longer the more trials there are, so the page
+  updates less often then, to spend most of the time on the simulation. The slider goes back to the results after fewer trials
 * The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one,
   and choose "Only the tail" to zoom into the losses beyond the 95% value at risk. Below, value at risk and expected
   shortfall are compared at several levels

@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -336,6 +337,34 @@ def test_pause_and_resume():
         sim = pf.simulate(trials, chunk_size=CHUNK_SIZE)
         assert session.history[-1].expected_shortfall == sim.expected_shortfall(0.999)
         np.testing.assert_allclose(session.history[-1].contributions, sim.es_contributions(0.999).values, rtol=1e-9)
+
+
+def test_batch_size():
+    size = dashboard.batch_size
+    assert size(0, 1e6, 0.0) == CHUNK_SIZE
+    # Fast updates: 10% more trials, or as many as possible in the time between two updates
+    assert size(100_000, 1e6, 0.002) == 10_000
+    assert size(10_000_000, 1e6, 0.01) == 400_000
+    # Slow updates: the simulation takes a multiple of their time, but at most 25% more trials
+    assert size(10_000_000, 1e6, 0.5) == 2_000_000
+    assert size(10_000_000, 1e6, 5.0) == 2_500_000
+    # Slow simulation
+    assert size(100_000, 100.0, 0.01) == CHUNK_SIZE
+
+
+def test_slow_updates_do_not_shrink_the_batches(sample, monkeypatch):
+    # An update takes longer than BATCH_SECONDS, like with very many trials
+    monkeypatch.setattr(dashboard, "BATCH_SECONDS", 0.005)
+    snapshot = dashboard.Snapshot.of
+
+    def slow(*args):
+        time.sleep(0.02)
+        return snapshot(*args)
+
+    monkeypatch.setattr(dashboard.Snapshot, "of", slow)
+    trials = [s.trials for s in finished(sample, trials=400_000).history]
+    assert len(trials) < 60
+    assert min(np.diff(trials)[-10:-1]) > 10 * CHUNK_SIZE
 
 
 def test_history_is_thinned_out(sample, monkeypatch):
