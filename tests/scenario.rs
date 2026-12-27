@@ -86,6 +86,36 @@ fn factor_contributions_split_the_systematic_risk() {
 }
 
 #[test]
+fn tail_profile_covers_all_trials_of_the_tail() {
+    let pf = small();
+    for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
+        let mut cfg = SimulationConfig::new(20_300, 500, 1);
+        cfg.shift = shift;
+        let sim = pf.run(&cfg);
+        let split = sim.distribution().tail_split(0.99);
+        let tail = Portfolio::tail_trials(&sim.losses, &split);
+        assert!(tail.is_sorted_by(|&a, &b| sim.losses[a] >= sim.losses[b]));
+        assert_eq!(tail.len(), sim.losses.iter().filter(|l| split.indicator(**l) > 1e-6).count());
+        let mut part = vec![0; 20_300];
+        tail.iter().enumerate().for_each(|(i, &t)| part[t] = (i * 7 / tail.len()) as u16);
+        let (losses, migrations, profile, weights) = pf.tail_profile(&cfg, &sim.losses, &split, &part, 7);
+        let (expected, expected_migrations) = pf.tail_migrations(&cfg, &sim.losses, &split);
+        assert!(losses.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-9 * b.abs().max(1.0)));
+        assert!(migrations.iter().zip(&expected_migrations).all(|(a, b)| (a - b).abs() < 1e-9 * b.abs().max(1.0)));
+        // The same as from the losses in the single trials
+        let single = pf.trial_losses(&cfg, &tail);
+        let (mut sums, mut total) = (ndarray::Array2::<f64>::zeros((40, 7)), [0.0; 7]);
+        for (row, &t) in single.rows().into_iter().zip(&tail) {
+            let weight = split.indicator(sim.losses[t]) * sim.weights.as_ref().map_or(1.0, |w| w[t]);
+            total[usize::from(part[t])] += weight;
+            (0..40).for_each(|b| sums[[b, usize::from(part[t])]] += weight * row[b]);
+        }
+        assert!(weights.iter().zip(total).all(|(a, b)| (a - b).abs() < 1e-9 * b));
+        assert!(profile.iter().zip(&sums).all(|(a, b)| (a - b).abs() < 1e-9 * b.abs().max(1.0)));
+    }
+}
+
+#[test]
 fn risk_group_contributions_split_the_specific_risk() {
     // Batches, a last chunk that is not full and importance sampling
     let pf = small();

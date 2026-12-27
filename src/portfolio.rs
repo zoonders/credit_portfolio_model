@@ -466,14 +466,26 @@ enum Count<'a> {
     One(usize),
 }
 
+/// Sums over the tail besides the losses of the borrowers
+struct TailSums {
+    /// Summed weights of the trials by rating class, see [`Observe::Tail`]
+    migrations: Vec<f64>,
+    /// Weighted losses by part of the tail (columns) per borrower (rows), and the summed weights of
+    /// the parts in the last row. Empty without parts
+    profile: Vec<f64>,
+}
+
+/// Part of the tail that every trial belongs to, and the number of parts
+type Parts<'a> = (&'a [u16], usize);
+
 /// What to keep of the rating migrations in a batch
 enum Observe<'a> {
     Nothing,
     /// The rating classes in the bands of the borrowers, given with the ranks of the trials
     Classes(&'a Recorder<'a>, &'a [u32]),
-    /// Summed weights of the trials by rating class, `w + 1` values per borrower with the number of
-    /// padded thresholds `w`
-    Migrations(&'a mut [f64]),
+    /// Migrations and profile of the trials with a weight. The migrations have `w + 1` values per
+    /// borrower with the number of padded thresholds `w`
+    Tail(&'a mut TailSums, Option<Parts<'a>>),
 }
 
 /// Everything a simulation needs besides the portfolio, built once per call
@@ -523,11 +535,15 @@ fn idiosyncratic_body(
     let w = pad.w;
     // The trials with a weight, usually a small part of them
     let counted: Vec<(usize, f64)> = match observe {
-        Observe::Migrations(_) => acc.iter().copied().enumerate().filter(|(_, a)| *a != 0.0).collect(),
+        Observe::Tail(..) => acc.iter().copied().enumerate().filter(|(_, a)| *a != 0.0).collect(),
         _ => Vec::new(),
     };
     assert!(acc.len() == t_len && e1.len() == t_len && e2.len() == t_len && z.len() == t_len && loss.len() == t_len);
     out.fill(0.0);
+    if let Observe::Tail(sums, Some((part, parts))) = &mut observe {
+        let weights = &mut sums.profile[fl.params.len() * *parts..];
+        counted.iter().for_each(|&(t, a)| weights[usize::from(part[t])] += a);
+    }
     for gs in fl.group_start.windows(2) {
         // The only borrower of a group has the group variable merged into its own (`c2 = 0`)
         if gs[1] - gs[0] > 1 {
@@ -564,10 +580,16 @@ fn idiosyncratic_body(
             match &mut observe {
                 Observe::Nothing => (),
                 Observe::Classes(recorder, ranks) => recorder.record(b, ranks, z, c),
-                Observe::Migrations(sums) => {
-                    let sums = &mut sums[b * (w + 1)..][..w + 1];
+                Observe::Tail(sums, parts) => {
+                    let migrations = &mut sums.migrations[b * (w + 1)..][..w + 1];
                     for &(t, a) in &counted {
-                        sums[c.iter().map(|&c| usize::from(c < z[t])).sum::<usize>()] += a;
+                        migrations[c.iter().map(|&c| usize::from(c < z[t])).sum::<usize>()] += a;
+                    }
+                    if let Some((part, parts)) = parts {
+                        let profile = &mut sums.profile[b * *parts..][..*parts];
+                        for &(t, a) in &counted {
+                            profile[usize::from(part[t])] += a * loss[t];
+                        }
                     }
                 }
             }
@@ -939,10 +961,32 @@ impl Portfolio {
     /// are the migration probabilities in the tail, and with the losses per class as weights the
     /// rows add up to the losses in the tail.
     pub fn tail_migrations(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit) -> (Array1<f64>, Array2<f64>) {
+        let (el, migrations, _) = self.tail_sums(cfg, losses, tail, None);
+        (el, migrations)
+    }
+
+    /// [`Portfolio::tail_migrations`], and how the losses change over the tail. The trials of `cfg`
+    /// are assigned to one of `parts` parts by `part`, e.g. by the rank of the portfolio loss. The
+    /// profile has the mean loss of every borrower (rows) in every part (columns) as
+    /// `profile[[b, i]] / weights[i]`, both are sums that can be added up like [`Portfolio::tail_losses`].
+    ///
+    /// Returns the losses, the migrations, the profile and the weights.
+    pub fn tail_profile(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit, part: &[u16], parts: usize) -> (Array1<f64>, Array2<f64>, Array2<f64>, Array1<f64>) {
+        assert_eq!(part.len(), cfg.num_trials, "One part per trial needed");
+        assert!(part.iter().all(|&i| usize::from(i) < parts), "Part out of range");
+        let (el, migrations, mut profile) = self.tail_sums(cfg, losses, tail, Some((part, parts)));
+        let weights = profile.split_off(self.num_borrower * parts);
+        (el, migrations, Array2::from_shape_vec((self.num_borrower, parts), profile).expect("One row per borrower"), Array1::from(weights))
+    }
+
+    fn tail_sums(&self, cfg: &SimulationConfig, losses: &[f64], tail: &TailSplit, parts: Option<Parts>) -> (Array1<f64>, Array2<f64>, Vec<f64>) {
         let width = Padded::width(&self.flat) + 1;
-        let sums = Mutex::new(vec![0.0; self.num_borrower * width]);
-        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false, None, Some(&sums));
-        let sums = sums.into_inner().unwrap();
+        let sums = Mutex::new(TailSums {
+            migrations: vec![0.0; self.num_borrower * width],
+            profile: vec![0.0; parts.map_or(0, |(_, parts)| (self.num_borrower + 1) * parts)],
+        });
+        let (_, _, el, _) = self.run_inner(cfg, Some((losses, tail)), false, None, Some((&sums, parts)));
+        let TailSums { migrations: sums, profile } = sums.into_inner().unwrap();
         let fl = &self.flat;
         let classes = |b: usize| fl.loss_start[b + 1] - fl.loss_start[b];
         let mut out = Array2::zeros((self.num_borrower, (0..self.num_borrower).map(classes).max().unwrap_or(0)));
@@ -952,7 +996,15 @@ impl Portfolio {
                 out[[b, c]] = sums[c];
             }
         }
-        (Array1::from(el), out)
+        (Array1::from(el), out, profile)
+    }
+
+    /// Indices of the trials in the tail, the largest loss first
+    pub fn tail_trials(losses: &[f64], tail: &TailSplit) -> Vec<usize> {
+        // Not the ones that are only partly in the tail due to rounding
+        let mut trials: Vec<usize> = (0..losses.len()).filter(|&t| tail.indicator(losses[t]) > 1e-6).collect();
+        trials.par_sort_unstable_by(|&a, &b| losses[b].total_cmp(&losses[a]).then(a.cmp(&b)));
+        trials
     }
 
     /// Incremental value at risk of every borrower in portfolio order: the value at risk of the
@@ -1294,9 +1346,9 @@ impl Portfolio {
 
     /// Simulate all chunks of `cfg` in parallel. Returns the losses, the likelihood ratios (with
     /// a shift), the per-borrower sums and, if `want_normals`, the iid systematic normals. The
-    /// sums of [`Observe::Migrations`] are added to `migrations`.
+    /// sums of [`Observe::Tail`] are added to `sums`.
     #[allow(clippy::type_complexity)]
-    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool, record: Option<&Recorder>, migrations: Option<&Mutex<Vec<f64>>>) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
+    fn run_inner(&self, cfg: &SimulationConfig, tail: Option<(&[f64], &TailSplit)>, want_normals: bool, record: Option<&Recorder>, sums: Option<(&Mutex<TailSums>, Option<Parts>)>) -> (Vec<f64>, Option<Vec<f64>>, Vec<f64>, Option<Vec<f64>>) {
         let num_trials = cfg.num_trials;
         let chunk_size = cfg.chunk_size.max(1);
         let k = self.risk_factors;
@@ -1339,7 +1391,10 @@ impl Portfolio {
             let ChunkOut { losses, mut weights, mut normals, previous } = job;
             let mut s = self.scratch(batch);
             let mut loc_borr = vec![0_f64; self.num_borrower];
-            let mut loc_migrations = migrations.map(|_| vec![0_f64; self.num_borrower * (plan.pad.w + 1)]);
+            let mut loc_sums = sums.map(|(_, parts)| {
+                let profile = vec![0_f64; parts.map_or(0, |(_, parts)| (self.num_borrower + 1) * parts)];
+                (TailSums { migrations: vec![0_f64; self.num_borrower * (plan.pad.w + 1)], profile }, parts)
+            });
             let len = losses.len();
             let mut start = 0;
             while start < len && !cfg.progress.as_ref().is_some_and(Progress::is_cancelled) {
@@ -1356,9 +1411,9 @@ impl Portfolio {
                     normals.as_deref_mut().map(|n| &mut n[start * k..end * k]),
                     tail.map_or(Count::All, |(_, split)| Count::Tail(&previous.unwrap()[start..end], split)),
                     start,
-                    match (record, &mut loc_migrations) {
+                    match (record, &mut loc_sums) {
                         (Some(r), _) => Observe::Classes(r, r.ranks(chunk * chunk_size + start..chunk * chunk_size + end)),
-                        (None, Some(sums)) => Observe::Migrations(sums),
+                        (None, Some((sums, parts))) => Observe::Tail(sums, parts.map(|(part, parts)| (&part[chunk * chunk_size + start..chunk * chunk_size + end], parts))),
                         (None, None) => Observe::Nothing,
                     },
                 );
@@ -1370,8 +1425,10 @@ impl Portfolio {
             let mut share = out_borr.lock().unwrap();
             share.iter_mut().zip(&loc_borr).for_each(|(a, b)| *a += b);
             drop(share);
-            if let (Some(total), Some(sums)) = (migrations, loc_migrations) {
-                total.lock().unwrap().iter_mut().zip(&sums).for_each(|(a, b)| *a += b);
+            if let (Some((total, _)), Some((sums, _))) = (sums, loc_sums) {
+                let mut total = total.lock().unwrap();
+                total.migrations.iter_mut().zip(&sums.migrations).for_each(|(a, b)| *a += b);
+                total.profile.iter_mut().zip(&sums.profile).for_each(|(a, b)| *a += b);
             }
         });
 

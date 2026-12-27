@@ -608,6 +608,39 @@ impl Simulation {
         Ok((sums.to_vec().into_pyarray(py), migrations.into_raw_vec_and_offset().0.into_pyarray(py).reshape(shape)?))
     }
 
+    fn tail_trials<'py>(&self, py: Python<'py>, level: f64) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        check_level("level", level)?;
+        let tail = self.measure(py, |d| d.tail_split(level));
+        let trials = py.detach(|| portfolio::Portfolio::tail_trials(&self.result.losses, &tail));
+        Ok(PyArray1::from_iter(py, trials.into_iter().map(|t| t as i64)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (level, part, *, first_trial = 0, num_trials = None))]
+    fn tail_profile<'py>(
+        &self,
+        py: Python<'py>,
+        level: f64,
+        part: PyArrayLike1<'_, u16, AllowTypeChange>,
+        first_trial: usize,
+        num_trials: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>)> {
+        let (cfg, trials, tail) = self.tail_part(py, level, first_trial, num_trials)?;
+        let part = part.as_array();
+        check(part.len() == self.cfg.num_trials, || format!("part has {} values, the simulation has {} trials", part.len(), self.cfg.num_trials))?;
+        // The same number for every range of trials
+        let parts = part.iter().max().map_or(0, |&i| usize::from(i) + 1);
+        let part: Vec<u16> = part.iter().skip(trials.start).take(trials.len()).copied().collect();
+        let (sums, migrations, profile, weights) = py.detach(|| self.model.portfolio.tail_profile(&cfg, &self.result.losses[trials], &tail, &part, parts));
+        let (classes, shape) = (migrations.dim(), profile.dim());
+        Ok((
+            sums.to_vec().into_pyarray(py),
+            migrations.into_raw_vec_and_offset().0.into_pyarray(py).reshape(classes)?,
+            profile.into_raw_vec_and_offset().0.into_pyarray(py).reshape(shape)?,
+            weights.to_vec().into_pyarray(py),
+        ))
+    }
+
     #[pyo3(signature = (level, *, progress = false))]
     fn es_contributions(&self, py: Python<'_>, level: f64, progress: bool) -> PyResult<Contributions> {
         check_level("level", level)?;

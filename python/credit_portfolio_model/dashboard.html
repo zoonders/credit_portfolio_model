@@ -659,10 +659,9 @@ function drawGroup(g) {
     ...(g.sources ? [heading("Where its risk comes from"), waterfallLegend(), el("div", { class: "scroll", style: "max-height:none" }, drivers),
       note("The baseline is the expected loss of the group if all risk factors are at their average. The factors add what their moves in the tail cost, negative values lower the loss. "
         + (g.clients > 1 ? "The risk group adds losses that its clients have together beyond the factors, through their common risk driver (eps). The rest is due to single clients." : "The rest is due to the client itself, as there are no others in the group."))] : []),
-    ...(g.worst ? [heading(`Its loss in the ${g.worst.loss.length} worst trials for the portfolio`), chart,
-      note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the group takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []),
+    ...(g.tail ? [heading(tailTitle(g.tail)), chart, note(tailNote(g.tail, "group"))] : []),
     el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
-  if (g.worst) drawWorst(chart, g.worst, "risk group");
+  if (g.tail) drawTail(chart, g.tail, "risk group");
 }
 
 function drawClient(c) {
@@ -709,10 +708,9 @@ function drawClient(c) {
     ...(c.related.length ? [el("h3", { style: "margin-top:20px" }, "Clients with the highest correlation"), clients(c.related, true),
       note("Correlation of the asset values, which decide about the ratings. It is computed from the model, without simulation: from the shares of systematic risk (r2), the risk factors and their correlations, "
         + "and within a risk group also from the common risk driver (eps). The correlation of losses or defaults is usually lower.")] : []),
-    ...(c.worst ? [el("h3", { style: "margin-top:20px" }, `Its loss in the ${c.worst.loss.length} worst trials for the portfolio`), chart,
-      note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the client takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []), el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
+    ...(c.tail ? [el("h3", { style: "margin-top:20px" }, tailTitle(c.tail)), chart, note(tailNote(c.tail, "client"))] : []), el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
   if (known) drawMigrations(migrations, c);
-  if (c.worst) drawWorst(chart, c.worst, "client");
+  if (c.tail) drawTail(chart, c.tail, "client");
 }
 
 const ratingName = (c, i) => `${i}${i === c.rating ? " (now)" : i === c.ratings.length - 1 ? " (default)" : ""}`;
@@ -745,27 +743,38 @@ function drawMigrations(box, c) {
   }, () => mark(-1));
 }
 
-/** Losses of the `what` in the worst trials for the portfolio */
-function drawWorst(box, { portfolio, loss }, what) {
+const tailTitle = t => `Its loss in ${t.trials === 1 ? "the only trial" : `all ${full.format(t.trials)} trials`} beyond the VaR ${levelName(state.settings.level)}`;
+const tailNote = (t, what) => {
+  const n = t.loss.length, few = Math.floor(t.trials / n), many = Math.ceil(t.trials / n);
+  return (many === 1 ? "Every bar is one trial, from the largest loss of the portfolio on the left to the value at risk on the right. "
+    : `The trials are sorted from the largest loss of the portfolio on the left to the value at risk on the right. Every bar is the average of ${few === many ? full.format(few) : `${full.format(few)} or ${full.format(many)}`} trials. `)
+    + `If the bars are higher on the left, the ${what} takes part in the very worst outcomes in particular. Bars below zero are gains, no bar means no loss.`;
+};
+
+/** Losses of the `what` beyond the value at risk, sorted by the loss of the portfolio */
+function drawTail(box, { trials, portfolio, loss }, what) {
   const W = Math.max(260, box.clientWidth), H = 190, m = { l: 64, r: 8, t: 10, b: 24 }, n = loss.length;
   let lo = Math.min(0, ...loss), hi = Math.max(0, ...loss);
   if (lo === hi) hi = 1;
   const step = (W - m.l - m.r) / n, y = v => H - m.b - (v - lo) / (hi - lo) * (H - m.t - m.b);
-  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": `Loss of the ${what} in the worst trials` });
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": `Loss of the ${what} in the trials beyond the value at risk` });
   for (const t of ticks(lo, hi, 4)) svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }), el("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, compact(t)));
+  const gap = Math.min(2, step / 4);
   const bars = loss.map((v, i) => {
-    const h = Math.abs(y(v) - y(0)), w = Math.max(1, Math.min(24, step - 2)), bar = el("rect", { class: "bar", x: m.l + step * i + (step - w) / 2, width: w, y: Math.min(y(v), y(0)), height: h, rx: Math.min(2, h / 2) });
+    const h = Math.abs(y(v) - y(0)), w = Math.min(24, step - gap), bar = el("rect", { class: "bar", x: m.l + step * i + (step - w) / 2, width: w, y: Math.min(y(v), y(0)), height: h, rx: Math.min(2, w / 3, h / 2) });
     svg.append(bar);
     return bar;
   });
   svg.append(el("line", { class: "axis", x1: m.l, x2: W - m.r, y1: y(0), y2: y(0) }),
-    el("text", { x: m.l, y: H - 4 }, "Worst trial"), el("text", { x: W - m.r, y: H - 4, "text-anchor": "end" }, `Number ${n}`));
+    el("text", { x: m.l, y: H - 4 }, "Worst trial"), ...(trials > 1 ? [el("text", { x: W - m.r, y: H - 4, "text-anchor": "end" }, `Number ${full.format(trials)}`)] : []));
   box.replaceChildren(svg);
-  hover(svg, "worst", e => {
+  hover(svg, "tail", e => {
     const r = svg.getBoundingClientRect(), i = Math.floor(((e.clientX - r.left) * W / r.width - m.l) / step);
     bars.forEach((b, k) => b.classList.toggle("hover", k === i));
     if (i < 0 || i >= n) return hideTip();
-    showTip(e, i ? `Worst trial number ${i + 1}` : "Worst trial", [[amount(loss[i]), `loss of the ${what}`], [amount(portfolio[i]), "loss of the portfolio"]]);
+    const first = Math.ceil(i * trials / n) + 1, last = Math.ceil((i + 1) * trials / n), average = first < last ? "average " : "";
+    showTip(e, first < last ? `Worst trials number ${full.format(first)} to ${full.format(last)}` : first > 1 ? `Worst trial number ${full.format(first)}` : "Worst trial",
+      [[amount(loss[i]), `${average}loss of the ${what}`], [amount(portfolio[i]), `${average}loss of the portfolio`]]);
   }, () => bars.forEach(b => b.classList.remove("hover")));
 }
 

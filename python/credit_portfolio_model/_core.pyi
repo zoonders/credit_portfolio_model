@@ -221,6 +221,21 @@ class Simulation:
         their sum to get the migration probabilities in the tail.
         """
 
+    def tail_trials(self, level: float) -> NDArray[np.int64]:
+        """Indices of the trials beyond `level`, the largest loss first."""
+
+    def tail_profile(
+        self, level: float, part: ArrayLike, *, first_trial: int = 0, num_trials: int | None = None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """`tail_migrations`, and how the losses of the borrowers change over the tail.
+
+        `part` assigns all trials of the simulation to a part `0, 1, ...` of the tail, e.g. by their
+        position in `tail_trials`. It does not matter for trials outside of the tail.
+        Returns `(losses, migrations, profile, weights)`: `profile` has the (weighted) sum of the
+        losses of every borrower (rows) in every part (columns), `weights` the summed weights of the
+        trials per part. So `profile / weights` are the mean losses.
+        """
+
     def es_contributions(self, level: float, *, progress: bool = False) -> Contributions:
         """Contributions of the borrowers to the expected shortfall at `level`.
 

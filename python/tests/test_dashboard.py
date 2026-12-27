@@ -150,7 +150,8 @@ def test_points_are_limited(monkeypatch):
 def test_client_details(sample):
     session = finished(sample, trials=20_000, level=0.99)
     sim = sample.simulate(20_000, chunk_size=CHUNK_SIZE)
-    worst = np.sort(sim.losses)[::-1][: dashboard.WORST_TRIALS]
+    # All 200 trials beyond the value at risk, two per bar
+    worst = np.sort(sim.losses)[::-1][:200].reshape(100, 2).mean(axis=1)
     total = np.zeros(len(worst))
     for b, name in enumerate(sample.borrower_ids):
         c = session.state(client=name)["view"]["client"]
@@ -161,8 +162,10 @@ def test_client_details(sample):
         # The migrations in the tail explain the contribution
         assert sum(r["tail_probability"] for r in c["ratings"]) == pytest.approx(1)
         assert sum(r["tail_probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["contribution"])
-        assert c["worst"]["portfolio"] == list(worst)
-        total += c["worst"]["loss"]
+        assert c["tail"]["trials"] == 200
+        assert c["tail"]["portfolio"] == pytest.approx(worst)
+        assert np.mean(c["tail"]["loss"]) == pytest.approx(c["contribution"])
+        total += c["tail"]["loss"]
         members = {x for x, g in zip(sample.borrower_ids, sample.borrower_risk_group) if g == c["risk_group"]}
         assert {m["id"] for m in c["members"]} == members - {name}
         correlation = sample.asset_correlation(name)
@@ -173,6 +176,17 @@ def test_client_details(sample):
     assert session.state(client="nobody")["view"]["client"] is None
 
 
+def test_few_trials_beyond_the_value_at_risk(sample):
+    session = finished(sample, trials=30_000, level=0.999)
+    sim = sample.simulate(30_000, chunk_size=CHUNK_SIZE)
+    tail = session.state(client="B01")["view"]["client"]["tail"]
+    assert (tail["trials"], len(tail["loss"])) == (30, 30)
+    np.testing.assert_allclose(tail["loss"], sim.trial_losses(sim.tail_trials(0.999))[:, sample.borrower_ids.index("B01")])
+    # An earlier state has its own trials
+    early = session.state(1_000, client="B01")["view"]["client"]["tail"]
+    assert early["trials"] == 1
+
+
 def test_risk_group_details(sample):
     session = finished(sample, trials=20_000, level=0.99)
     contributions = session.history[-1].contributions
@@ -180,7 +194,7 @@ def test_risk_group_details(sample):
     assert everything["group"] is None and everything["groups_found"] == sample.num_risk_groups
     assert [g["id"] for g in session.state(group_search="?g_b")["view"]["groups"]] == ["RG_B"]
     assert session.state(group_search="nothing")["view"]["groups"] == []
-    total = np.zeros(dashboard.WORST_TRIALS)
+    total = np.zeros(dashboard.TAIL_PARTS)
     for position, row in enumerate(everything["groups"], 1):
         g = session.state(group=row["id"])["view"]["group"]
         assert {k: g[k] for k in row} == row and g["position"] == position
@@ -200,8 +214,8 @@ def test_risk_group_details(sample):
         assert correlation.pop(g["id"]) == 1
         assert {r["id"]: r["correlation"] for r in g["related"]} == correlation
         assert [r["correlation"] for r in g["related"]] == sorted(correlation.values(), reverse=True)
-        total += g["worst"]["loss"]
-    np.testing.assert_allclose(total, g["worst"]["portfolio"])
+        total += g["tail"]["loss"]
+    np.testing.assert_allclose(total, g["tail"]["portfolio"])
     assert session.state(group="nothing")["view"]["group"] is None
 
 

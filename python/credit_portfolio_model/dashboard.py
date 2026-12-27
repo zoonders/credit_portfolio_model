@@ -71,11 +71,11 @@ the simulation takes at least this many times as long as the updates"""
 MAX_GROWTH = 0.25
 """Limit of the size of these larger batches relative to the trials so far"""
 DETAILS_GROWTH = 4
-"""The incremental value at risk and the worst trials are updated when the trials grew by this factor, and at the end"""
+"""The incremental value at risk and the losses beyond the value at risk are updated when the trials grew by this factor, and at the end"""
 LEVELS = (0.95, 0.99, 0.995, 0.999, 0.9997)
 """Levels of the risk measures table, besides the one of the settings"""
-WORST_TRIALS = 30
-"""Trials with the largest losses that are shown per client"""
+TAIL_PARTS = 100
+"""Bars in the chart of the losses beyond the value at risk. With more trials, a bar is the average of several"""
 MAX_GROUPS = 50
 """Most risk groups listed"""
 MAX_RELATED = 10
@@ -112,6 +112,19 @@ class Settings:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True, eq=False)
+class Tail:
+    """Mean losses in all trials beyond the value at risk, sorted by the loss of the portfolio
+    (descending) and split into parts of the same number of trials"""
+
+    trials: int
+    """Number of trials beyond the value at risk"""
+    portfolio: NDArray[np.float64]
+    """Mean loss of the portfolio per part"""
+    clients: NDArray[np.float64]
+    """Mean loss of the borrowers (rows) per part (columns)"""
+
+
+@dataclass(frozen=True, kw_only=True, slots=True, eq=False)
 class Details:
     """Results that need to simulate trials again"""
 
@@ -131,10 +144,8 @@ class Details:
     """Contribution of its risk group to the expected shortfall per borrower"""
     migrations: NDArray[np.float64]
     """Probabilities of the rating classes (columns) in the tail per borrower (rows)"""
-    worst: NDArray[np.float64]
-    """Largest losses of the portfolio, descending"""
-    worst_clients: NDArray[np.float64]
-    """Losses of all borrowers (columns) in these trials (rows)"""
+    tail: Tail | None
+    """Losses beyond the value at risk. At the end of the simulation they come with the final contributions"""
 
 
 @dataclass(frozen=True, kw_only=True, slots=True, eq=False)
@@ -445,11 +456,10 @@ class Session:
         self.refined, self.status = 0.0, "incremental"
         try:
             values, errors = sim.incremental_value_at_risk_with_error(self.settings.level, callback=self._progress)
+            # The final ones are computed together with the contributions, see `_refine`
+            tail = (details.tail if details else None) if final else self._tail_pass(sim)[2]
         except _Stopped:
             return False
-        count = min(WORST_TRIALS, n)
-        worst = np.argpartition(sim.losses, n - count)[n - count :]
-        worst = worst[np.argsort(-sim.losses[worst], kind="stable")]
         factors, baseline, factor_mean = sim.factor_contributions(self.settings.level)
         self._change_last(
             details=Details(
@@ -461,8 +471,7 @@ class Session:
                 baseline=baseline,
                 group=sim.risk_group_contributions(self.settings.level),
                 migrations=_probabilities(self._migrations),
-                worst=sim.losses[worst],
-                worst_clients=sim.trial_losses(worst),
+                tail=tail,
             )
         )
         self.status = "running"
@@ -486,25 +495,36 @@ class Session:
         if self.history[-1].final:
             return True
         self.refined, self.status = 0.0, "refining"
-        total = sim.num_trials
-        part = math.ceil(total / 50 / CHUNK_SIZE) * CHUNK_SIZE
-        tail: NDArray[np.float64] | float = 0.0
-        migrations: NDArray[np.float64] | float = 0.0
-        for first in range(0, total, part):
-            if self._stop.is_set():
-                return False
-            more = sim.tail_migrations(level, first_trial=first, num_trials=min(part, total - first))
-            tail, migrations = tail + more[0], migrations + more[1]
-            self.refined = min(1.0, (first + part) / total)
-        self._tail, self._migrations = tail, migrations
+        try:
+            losses, migrations, tail = self._tail_pass(sim)
+        except _Stopped:
+            return False
+        self._tail, self._migrations = losses, migrations
         details = self.history[-1].details
         assert details is not None
         self._change_last(
-            details=replace(details, migrations=_probabilities(migrations)),
-            contributions=tail / ((1 - level) * total),
+            details=replace(details, migrations=_probabilities(migrations), tail=tail),
+            contributions=losses / ((1 - level) * sim.num_trials),
             final=True,
         )
         return True
+
+    def _tail_pass(self, sim: Simulation) -> tuple[NDArray[np.float64], NDArray[np.float64], Tail]:
+        """Simulate all trials again for the sums over the tail and its profile, see `Simulation.tail_profile`"""
+        level, total = self.settings.level, sim.num_trials
+        trials = sim.tail_trials(level)
+        count = len(trials)
+        part = np.zeros(total, dtype=np.uint16)
+        part[trials] = np.arange(count) * min(TAIL_PARTS, count) // count
+        step = math.ceil(total / 50 / CHUNK_SIZE) * CHUNK_SIZE
+        sums: list[NDArray[np.float64]] = []
+        for first in range(0, total, step):
+            self._progress(first / total)
+            more = sim.tail_profile(level, part, first_trial=first, num_trials=min(step, total - first))
+            sums = [a + b for a, b in zip(sums, more)] if sums else list(more)
+        losses, migrations, profile, weights = sums
+        clients = profile / weights
+        return losses, migrations, Tail(trials=count, portfolio=clients.sum(axis=0), clients=clients)
 
     # Scenario thread
 
@@ -759,10 +779,7 @@ class Session:
             ],
             "related": [rows[g] | {"correlation": float(correlation[g])} for g in order[:MAX_CORRELATED_GROUPS]],
             "sources": sources,
-            "worst": {
-                "portfolio": details.worst.tolist(),
-                "loss": details.worst_clients[:, members].sum(axis=1).tolist(),
-            } if details else None,
+            "tail": self._tail_losses(details, members),
         }
 
     def _points(self, snapshot: Snapshot) -> dict[str, Any]:
@@ -834,7 +851,19 @@ class Session:
                 }
                 for k, (p, v) in enumerate(zip(np.asarray(data.transition_probabilities), valuations))
             ],
-            "worst": {"portfolio": details.worst.tolist(), "loss": details.worst_clients[:, b].tolist()} if details else None,
+            "tail": self._tail_losses(details, np.array([b])),
+        }
+
+    @staticmethod
+    def _tail_losses(details: Details | None, clients: NDArray[np.intp]) -> dict[str, Any] | None:
+        """Losses of the sum of some clients beyond the value at risk"""
+        if details is None or details.tail is None:
+            return None
+        tail = details.tail
+        return {
+            "trials": tail.trials,
+            "portfolio": tail.portfolio.tolist(),
+            "loss": tail.clients[clients].sum(axis=0).tolist(),
         }
 
     def _histograms(self, sim: Simulation, snapshot: Snapshot, edges: NDArray[np.float64]) -> dict[str, Any]:
