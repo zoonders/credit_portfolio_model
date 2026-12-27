@@ -162,7 +162,7 @@ def test_client_details(sample):
         assert sum(r["tail_probability"] for r in c["ratings"]) == pytest.approx(1)
         assert sum(r["tail_probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["contribution"])
         assert c["worst"]["portfolio"] == list(worst)
-        total += c["worst"]["client"]
+        total += c["worst"]["loss"]
         members = {x for x, g in zip(sample.borrower_ids, sample.borrower_risk_group) if g == c["risk_group"]}
         assert {m["id"] for m in c["members"]} == members - {name}
         correlation = sample.asset_correlation(name)
@@ -171,6 +171,37 @@ def test_client_details(sample):
         assert [r["correlation"] for r in c["related"]] == list(correlation[order])
     np.testing.assert_allclose(total, worst)
     assert session.state(client="nobody")["view"]["client"] is None
+
+
+def test_risk_group_details(sample):
+    session = finished(sample, trials=20_000, level=0.99)
+    contributions = session.history[-1].contributions
+    everything = session.state()["view"]
+    assert everything["group"] is None and everything["groups_found"] == sample.num_risk_groups
+    assert [g["id"] for g in session.state(group_search="?g_b")["view"]["groups"]] == ["RG_B"]
+    assert session.state(group_search="nothing")["view"]["groups"] == []
+    total = np.zeros(dashboard.WORST_TRIALS)
+    for position, row in enumerate(everything["groups"], 1):
+        g = session.state(group=row["id"])["view"]["group"]
+        assert {k: g[k] for k in row} == row and g["position"] == position
+        members = [b for b, name in enumerate(sample.borrower_risk_group) if name == g["id"]]
+        assert {c["id"] for c in g["members"]} == {sample.borrower_ids[b] for b in members}
+        assert g["clients"] == len(g["members"])
+        risks = [c["contribution"] for c in g["members"]]
+        assert risks == sorted(contributions[members], reverse=True)
+        for name in ("contribution", "expected_loss", "value"):
+            assert sum(c[name] for c in g["members"]) == pytest.approx(g[name])
+        sources = g["sources"]
+        assert sources["baseline"] + sum(f["risk"] for f in sources["factors"]) + sources["specific"] == pytest.approx(g["contribution"])
+        weights = [sample.borrower(sample.borrower_ids[b]).risk_factors for b in members]
+        assert [f["factor"] for f in sources["factors"]] == sorted(set().union(*weights))
+        correlation = dict(zip(sample.risk_group_ids, sample.risk_group_correlation(g["id"])))
+        assert correlation.pop(g["id"]) == 1
+        assert {r["id"]: r["correlation"] for r in g["related"]} == correlation
+        assert [r["correlation"] for r in g["related"]] == sorted(correlation.values(), reverse=True)
+        total += g["worst"]["loss"]
+    np.testing.assert_allclose(total, g["worst"]["portfolio"])
+    assert session.state(group="nothing")["view"]["group"] is None
 
 
 @pytest.mark.parametrize("importance_sampling", [False, True])
@@ -438,6 +469,8 @@ def test_server(server):
     server.session.join()
     state = json.loads(request(server, "/api/state?client=B01")[1])
     assert state["scenario"]["changes"]["clients"] == {"B01": 0} and state["view"]["client"]["id"] == "B01"
+    view = json.loads(request(server, "/api/state?group=RG_A&group_search=rg_b")[1])["view"]
+    assert view["group"]["id"] == "RG_A" and [g["id"] for g in view["groups"]] == ["RG_B"]
     assert request(server, "/api/scenario", {"clients": {"X": 0}})[0] == 400
     assert request(server, "/api/resume", {"trials": 5_000})[0] == 200
     server.session.join()

@@ -42,6 +42,8 @@ class Portfolio:
     @property
     def borrower_ids(self) -> list[str]: ...
     @property
+    def risk_group_ids(self) -> list[str]: ...
+    @property
     def num_borrowers(self) -> int: ...
     @property
     def num_risk_groups(self) -> int: ...
@@ -72,6 +74,13 @@ class Portfolio:
         """Correlation of the asset value of a borrower with those of all borrowers.
 
         It follows from `r2`, `eps`, the risk factors and the risk groups, without simulation.
+        """
+
+    def risk_group_correlation(self, id: str) -> NDArray[np.float64]:
+        """Correlation of the asset value of a risk group with those of all risk groups.
+
+        The asset value of a group is the sum of those of its borrowers, weighted with their current
+        value. The result is in the order of `risk_group_ids`.
         """
 
     def scenario(

@@ -665,6 +665,40 @@ impl Portfolio {
             .collect()
     }
 
+    /// Correlation of the asset value of risk group `index` (in portfolio order) with those of all
+    /// risk groups, which is `1` for the group itself.
+    ///
+    /// The asset value of a group is the sum of those of its borrowers, weighted with their current
+    /// value (all the same if no borrower has a value). The correlations of the borrowers are those
+    /// of [`Portfolio::asset_correlation`]. Groups only have the systematic factors in common.
+    pub fn risk_group_correlation(&self, index: usize) -> Array1<f64> {
+        // Weights of the systematic factors and variance per group
+        let groups: Vec<(Array1<f64>, f64)> = self.risk_group.iter().map(|rg| {
+            let no_value = rg.iter_borrower().all(|b| b.value() == 0.0);
+            let mut factors = Array1::zeros(self.risk_factors);
+            let (mut common, mut idiosyncratic) = (0.0, 0.0);
+            for b in rg.iter_borrower() {
+                let size = if no_value { 1.0 } else { b.value() };
+                factors.scaled_add(size * b.rho().sqrt() / b.norm(), b.risk_factor_weights());
+                common += size * ((1.0 - b.rho()) * b.eps()).sqrt();
+                idiosyncratic += size * size * (1.0 - b.rho()) * (1.0 - b.eps());
+            }
+            let variance = factors.dot(&self.cov.dot(&factors)) + common * common + idiosyncratic;
+            (factors, variance)
+        }).collect();
+        let (factors, variance) = &groups[index];
+        let covariance = self.cov.dot(factors);
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, (f, v))| match (variance * v).sqrt() {
+                _ if i == index => 1.0,
+                scale if scale > 0.0 => f.dot(&covariance) / scale,
+                _ => 0.0,
+            })
+            .collect()
+    }
+
     /// Choose the cheaper way to compute the systematic factors. `force_dense` is only used by
     /// tests to compare both ways.
     fn systematic(&self, force_dense: Option<bool>) -> Systematic {

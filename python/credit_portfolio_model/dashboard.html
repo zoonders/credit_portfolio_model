@@ -89,6 +89,7 @@ td input[type=number] { width: 90px; min-height: 30px; padding: 3px 8px; }
 .scroll { overflow: auto; max-height: 320px; }
 .clients-scroll { overflow: auto; max-height: 540px; }
 .clients thead th, .names thead th { position: sticky; top: 0; background: var(--surface); }
+tfoot td { font-weight: 600; border-bottom: 0; }
 #search { width: 100%; }
 #found { margin: 8px 0; }
 summary { cursor: pointer; color: var(--ink-2); margin-top: 8px; }
@@ -173,7 +174,9 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
           </section>
           <section class="card">
             <h2>Risk by risk group</h2>
-            <div class="scroll" style="margin-top:8px"><table class="names" id="groups"></table></div>
+            <input type="search" id="group-search" maxlength="100" autocomplete="off" spellcheck="false" aria-label="Search all risk groups" placeholder="Search all risk groups, e.g. RG0*7" style="width:100%;margin-top:8px">
+            <p class="muted" id="groups-found" role="status" style="margin-top:8px"></p>
+            <div class="scroll"><table class="names" id="groups"></table></div>
             <p class="note" id="groups-note"></p>
           </section>
         </div>
@@ -272,6 +275,7 @@ let state = null;      // last answer of the server
 let selected = null;   // number of trials chosen with the slider, null: latest
 let formFor = "";      // settings the form was filled with
 let client = null;     // id of the client in the dialog
+let group = null;      // id of the risk group in the dialog, if there is no client
 const changes = new Map(); // new sizes of clients in the scenario, by id
 let requests = 0;
 let answered = "";     // text of the last answer
@@ -458,6 +462,7 @@ function drawLevels(view) {
 }
 
 const nameLink = id => { const b = el("button", { class: "link", type: "button", title: `Details of ${id}` }, id); b.dataset.client = id; return b; };
+const groupLink = id => { const b = el("button", { class: "link", type: "button", title: `Details of risk group ${id}` }, id); b.dataset.group = id; return b; };
 
 /** Table with a bar per row in the second column, as long as its risk */
 function drawBars(target, head, rows, risks) {
@@ -479,9 +484,12 @@ function drawSources(view, stats) {
   } else $("factors").replaceChildren();
   const total = state.portfolio.risk_groups, value = state.portfolio.value;
   drawBars($("groups"), ["Risk group", "", "Risk", "Share of risk", "Share of value", "Clients"],
-    view.groups.map(g => [g.id, amount(g.contribution), share(g.contribution), value > 0 ? shareFormat.format(g.value / value) : "", full.format(g.clients)]), view.groups.map(g => g.contribution));
-  $("groups-note").textContent = "The bars show the sum of the risk contributions of the clients in the group, which share a risk driver of their own. A share of risk far above the share of value marks a concentration."
-    + (total > view.groups.length ? ` The first ${full.format(view.groups.length)} of ${full.format(total)} groups.` : "");
+    view.groups.map(g => [groupLink(g.id), amount(g.contribution), share(g.contribution), value > 0 ? shareFormat.format(g.value / value) : "", full.format(g.clients)]), view.groups.map(g => g.contribution));
+  $("groups-note").textContent = "The bars show the sum of the risk contributions of the clients in the group, which share a risk driver of their own. A share of risk far above the share of value marks a concentration. Click a group to see its clients and its correlation with other groups.";
+  const listed = full.format(view.groups.length), more = view.groups_found > view.groups.length;
+  $("groups-found").textContent = $("group-search").value.trim() === "" ? (more ? `The first ${listed} of ${full.format(total)} groups` : `All ${full.format(total)} groups`)
+    : !view.groups_found ? "No risk group matches. * stands for any characters, ? for a single one."
+    : `${full.format(view.groups_found)} of ${full.format(total)} groups match` + (stats.es > 0 ? `, together ${share(view.groups_found_contribution)} of the risk` : "") + (more ? `. The first ${listed} are listed` : "");
 }
 
 function drawPoints(view, stats) {
@@ -543,12 +551,80 @@ function drawPoints(view, stats) {
   }
 }
 
+const fact = (name, value, note = "") => el("div", {}, el("span", { class: "muted" }, name), el("b", {}, value), el("span", { class: "muted" }, note));
+
+/** The dialog with the details of a client or a risk group */
+function drawDetails(view) {
+  const title = $("client-name").textContent, top = $("client").scrollTop;
+  if (client !== null && view?.client) drawClient(view.client);
+  else if (group !== null && view?.group) drawGroup(view.group);
+  else if ($("client").open) $("client").close();
+  // Also with charts, which are drawn after the texts
+  if ($("client-name").textContent === title) $("client").scrollTop = top;
+}
+
+/** Fill and open the dialog. While it shows the same, all scroll positions stay */
+function showDetails(title, ...content) {
+  const dialog = $("client"), body = $("client-body"), moved = $("client-name").textContent !== title;
+  const positions = moved ? [] : [...body.querySelectorAll(".scroll")].map(e => e.scrollTop);
+  $("client-name").textContent = title;
+  body.replaceChildren(...content);
+  if (!dialog.open) dialog.showModal();
+  if (moved) dialog.scrollTop = 0;
+  body.querySelectorAll(".scroll").forEach((e, i) => { e.scrollTop = positions[i] ?? 0; });
+}
+
+/** Changes the sizes of clients in the scenario and goes there */
+function whatIf(ids, percent) {
+  ids.forEach(id => changes.set(id, percent));
+  client = group = null;
+  $("client").close();
+  draw();
+  $("scenario").scrollIntoView({ behavior: "smooth" });
+}
+
+function drawGroup(g) {
+  const stats = state.history.find(s => s.trials === state.view.trials), { value, risk_groups } = state.portfolio, note = text => el("p", { class: "note" }, text);
+  const share = x => stats.es > 0 ? shareFormat.format(x / stats.es) : "", times = g.contribution / stats.es / (g.value / value);
+  const [first] = g.members;
+  const facts = el("div", { class: "facts" },
+    fact("Risk contribution", amount(g.contribution), stats.es > 0 ? `${share(g.contribution)} of the risk, number ${full.format(g.position)} of ${full.format(risk_groups)}` : ""),
+    fact("Current value", amount(g.value), value > 0 ? `${shareFormat.format(g.value / value)} of the portfolio` : ""),
+    fact("Expected loss", amount(g.expected_loss)),
+    ...(Number.isFinite(times) && times > 0 ? [fact("Risk for its size", `${compact(Number(times.toPrecision(2)))} times`, "the average of the portfolio")] : []),
+    fact("Clients", full.format(g.clients), g.clients > 1 && g.contribution > 0 ? `${first.id} has ${shareFormat.format(first.contribution / g.contribution)} of the risk` : ""));
+
+  const members = el("table", { class: "names" }), related = el("table", { class: "names" }), drivers = el("table"), chart = el("div");
+  const cell = x => x === null ? "" : amount(x), sum = key => g.members.reduce((a, c) => a + c[key], 0);
+  drawBars(members, ["Client", "", "Risk contribution", "Share of risk", "Incremental VaR", "Expected loss", "Current value"],
+    g.members.map(c => [nameLink(c.id), cell(c.contribution), share(c.contribution), c.incremental === null ? "" : el("span", {}, amount(c.incremental), ...(c.incremental_error === null ? [] : [el("span", { class: "muted" }, ` ± ${rough(Z95 * c.incremental_error)}`)])), cell(c.expected_loss), cell(c.value)]),
+    g.members.map(c => c.contribution));
+  if (g.clients > 1) members.append(el("tfoot", {}, el("tr", {}, ...["Risk group", "", amount(g.contribution), share(g.contribution), "", amount(sum("expected_loss")), amount(sum("value"))].map(c => el("td", {}, c)))));
+  drawBars(related, ["Risk group", "", "Correlation", "Risk contribution", "Current value", "Clients"],
+    g.related.map(r => [groupLink(r.id), shareFormat.format(r.correlation), amount(r.contribution), amount(r.value), full.format(r.clients)]), g.related.map(r => r.correlation));
+  if (g.sources) table(drivers, ["Source", "Risk"], [["Baseline", amount(g.sources.baseline)], ...g.sources.factors.map(f => [`Factor ${f.factor}`, amount(f.risk)]), ["Clients and their group", amount(g.sources.specific)]]);
+
+  const remove = el("button", { type: "button" }, "What if it is removed"), halve = el("button", { type: "button" }, "What if it is half as large"), ids = g.members.map(c => c.id);
+  remove.onclick = () => whatIf(ids, 0); halve.onclick = () => whatIf(ids, 50);
+  const others = risk_groups - 1, heading = text => el("h3", { style: "margin-top:20px" }, text);
+  showDetails(`Risk group ${g.id}`, facts,
+    el("h3", {}, "Clients"), el("div", { class: "scroll" }, members),
+    note("Ranked by risk contribution. Contributions, expected losses and values add up to those of the group. The incremental VaR does not: "
+      + "it is the effect of removing a single client. For the effect of removing the whole group, use the button below. Click a client to see its details."),
+    heading("Correlation with other risk groups"), ...(others ? [el("div", { class: "scroll" }, related),
+      note("Correlation of the asset values of the groups. The asset value of a group is the sum of those of its clients, weighted with their current value. It is computed from the model, without simulation: "
+        + "groups are only correlated through the risk factors, as the common risk driver of a group (eps) is its own. The correlation of losses or defaults is usually lower."
+        + (others > g.related.length ? ` The ${full.format(g.related.length)} of ${full.format(others)} groups with the highest correlation.` : ""))] : [note("There are no other risk groups.")]),
+    ...(g.sources ? [heading("Where its risk comes from"), el("div", { class: "scroll" }, drivers),
+      note("The baseline is the expected loss of the group if all risk factors are at their average. The factors add what their moves in the tail cost, negative values lower the loss. "
+        + "The rest is due to the clients themselves and the common risk driver of the group.")] : []),
+    ...(g.worst ? [heading(`Its loss in the ${g.worst.loss.length} worst trials for the portfolio`), chart,
+      note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the group takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []),
+    el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
+  if (g.worst) drawWorst(chart, g.worst, "risk group");
+}
+
 function drawClient(c) {
-  const dialog = $("client");
-  if (!client || !c) { if (dialog.open) dialog.close(); return; }
-  const moved = $("client-name").textContent !== c.id;
-  $("client-name").textContent = c.id;
-  const fact = (name, value, note = "") => el("div", {}, el("span", { class: "muted" }, name), el("b", {}, value), el("span", { class: "muted" }, note));
   const last = c.ratings.length - 1, risk = x => x === null ? "" : amount(x), stats = state.history.find(s => s.trials === state.view.trials);
   const facts = el("div", { class: "facts" },
     fact("Risk contribution", amount(c.contribution), stats.es > 0 ? `${shareFormat.format(c.contribution / stats.es)} of the risk, number ${full.format(c.position)}` : ""),
@@ -557,7 +633,7 @@ function drawClient(c) {
     fact("Expected loss", amount(c.expected_loss)),
     fact("Systematic risk", percent(c.r2), "of its asset value (r2)"),
     fact("Rating", String(c.rating), `of 0 to ${last}, ${last} is default`),
-    fact("Risk group", c.risk_group, c.group_clients > 1 ? `${full.format(c.group_clients)} clients` : "no other clients"));
+    fact("Risk group", groupLink(c.risk_group), c.group_clients > 1 ? `${full.format(c.group_clients)} clients` : "no other clients"));
   const drivers = el("table"), ratings = el("table"), rest = percent(1 - state.settings.level);
   table(drivers, ["Source", "Weight", "Risk"], [["Baseline", "", risk(c.baseline)], ...c.factors.map(f => [`Factor ${f.factor}`, compact(f.weight), risk(f.risk)]),
     ["Client and its group", "", risk(c.specific)]]);
@@ -576,10 +652,10 @@ function drawClient(c) {
     return el("div", { class: "scroll", style: group ? "max-height:none" : "" }, t);
   };
   const others = c.group_clients - 1;
-  const migrations = el("div"), chart = el("div"), size = percent => () => { changes.set(c.id, percent); client = null; dialog.close(); draw(); $("scenario").scrollIntoView({ behavior: "smooth" }); };
+  const migrations = el("div"), chart = el("div"), size = percent => () => whatIf([c.id], percent);
   const remove = el("button", { type: "button" }, "What if it is removed"), halve = el("button", { type: "button" }, "What if it is half as large");
   remove.onclick = size(0); halve.onclick = size(50);
-  $("client-body").replaceChildren(facts, ...(known ? [
+  showDetails(c.id, facts, ...(known ? [
       el("h3", {}, "Rating migrations, normally and in the tail"), el("div", { class: "legend" }, el("span", {}, "All trials"), el("span", { class: "second" }, `Tail (worst ${rest})`)), migrations] : [el("h3", {}, "Rating migrations")]),
     el("div", { class: "scroll" }, ratings), ...(known ? [note(migrationNote)] : []),
     el("h3", { style: "margin-top:20px" }, "Where its risk comes from"), el("div", { class: "scroll" }, drivers),
@@ -591,12 +667,10 @@ function drawClient(c) {
     ...(c.related.length ? [el("h3", { style: "margin-top:20px" }, "Clients with the highest correlation"), clients(c.related, true),
       note("Correlation of the asset values, which decide about the ratings. It is computed from the model, without simulation: from the shares of systematic risk (r2), the risk factors and their correlations, "
         + "and within a risk group also from the common risk driver (eps). The correlation of losses or defaults is usually lower.")] : []),
-    ...(c.worst ? [el("h3", { style: "margin-top:20px" }, `Its loss in the ${c.worst.client.length} worst trials for the portfolio`), chart,
+    ...(c.worst ? [el("h3", { style: "margin-top:20px" }, `Its loss in the ${c.worst.loss.length} worst trials for the portfolio`), chart,
       note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the client takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []), el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
-  if (!dialog.open) dialog.showModal();
-  if (moved) dialog.scrollTop = 0;
   if (known) drawMigrations(migrations, c);
-  if (c.worst) drawWorst(chart, c.worst);
+  if (c.worst) drawWorst(chart, c.worst, "client");
 }
 
 const ratingName = (c, i) => `${i}${i === c.rating ? " (now)" : i === c.ratings.length - 1 ? " (default)" : ""}`;
@@ -629,14 +703,15 @@ function drawMigrations(box, c) {
   }, () => mark(-1));
 }
 
-function drawWorst(box, { portfolio, client }) {
-  const W = Math.max(260, box.clientWidth), H = 190, m = { l: 64, r: 8, t: 10, b: 24 }, n = client.length;
-  let lo = Math.min(0, ...client), hi = Math.max(0, ...client);
+/** Losses of the `what` in the worst trials for the portfolio */
+function drawWorst(box, { portfolio, loss }, what) {
+  const W = Math.max(260, box.clientWidth), H = 190, m = { l: 64, r: 8, t: 10, b: 24 }, n = loss.length;
+  let lo = Math.min(0, ...loss), hi = Math.max(0, ...loss);
   if (lo === hi) hi = 1;
   const step = (W - m.l - m.r) / n, y = v => H - m.b - (v - lo) / (hi - lo) * (H - m.t - m.b);
-  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Loss of the client in the worst trials" });
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": `Loss of the ${what} in the worst trials` });
   for (const t of ticks(lo, hi, 4)) svg.append(el("line", { class: "grid", x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }), el("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, compact(t)));
-  const bars = client.map((v, i) => {
+  const bars = loss.map((v, i) => {
     const h = Math.abs(y(v) - y(0)), w = Math.max(1, Math.min(24, step - 2)), bar = el("rect", { class: "bar", x: m.l + step * i + (step - w) / 2, width: w, y: Math.min(y(v), y(0)), height: h, rx: Math.min(2, h / 2) });
     svg.append(bar);
     return bar;
@@ -648,7 +723,7 @@ function drawWorst(box, { portfolio, client }) {
     const r = svg.getBoundingClientRect(), i = Math.floor(((e.clientX - r.left) * W / r.width - m.l) / step);
     bars.forEach((b, k) => b.classList.toggle("hover", k === i));
     if (i < 0 || i >= n) return hideTip();
-    showTip(e, i ? `Worst trial number ${i + 1}` : "Worst trial", [[amount(client[i]), "loss of the client"], [amount(portfolio[i]), "loss of the portfolio"]]);
+    showTip(e, i ? `Worst trial number ${i + 1}` : "Worst trial", [[amount(loss[i]), `loss of the ${what}`], [amount(portfolio[i]), "loss of the portfolio"]]);
   }, () => bars.forEach(b => b.classList.remove("hover")));
 }
 
@@ -792,7 +867,7 @@ function draw() {
     paused: `Paused after ${full.format(done)} of ${full.format(settings.trials)} trials`,
     done: `Finished: ${full.format(done)} trials`,
   }[status] || "";
-  if (!view) return drawClient(null);
+  if (!view) return drawDetails(null);
 
   const index = history.findIndex(s => s.trials === view.trials), stats = history[index];
   $("slider").max = history.length - 1;
@@ -808,7 +883,7 @@ function draw() {
   drawPoints(view, stats);
   drawChanges();
   drawComparison();
-  drawClient(view.client);
+  drawDetails(view);
   const boxes = $("convergence");
   if (!boxes.children.length) MEASURES.forEach(() => boxes.append(el("div", { style: "min-width:0" }, el("p"), el("div"))));
   MEASURES.forEach((measure, i) => {
@@ -867,7 +942,9 @@ async function refresh() {
   const id = ++requests, query = new URLSearchParams({ rank: $("rank").value });
   if (selected !== null) query.set("trials", selected);
   if ($("search").value.trim()) query.set("search", $("search").value);
+  if ($("group-search").value.trim()) query.set("group_search", $("group-search").value);
   if (client !== null) query.set("client", client);
+  else if (group !== null) query.set("group", group);
   let answer;
   try {
     answer = await (await fetch(`/api/state?${query}`)).text();
@@ -900,7 +977,8 @@ async function load(data) {
   if (await send("load", data)) await start();
 }
 
-function openClient(id) { client = id; hideTip(); refresh(); }
+function openClient(id) { client = id; group = null; hideTip(); refresh(); }
+function openGroup(id) { group = id; client = null; hideTip(); refresh(); }
 
 function save(name, url) { el("a", { href: url, download: name }).click(); }
 const fileName = suffix => `${state.portfolio.name.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "portfolio"}-${suffix}`;
@@ -914,10 +992,12 @@ function report() {
   get("points-note").textContent = $("points-note").textContent.replace(" Click a dot for the details of the client.", "");
   if (state.scenario) get("scenario-form").remove(); else get("scenario").remove();
   [...get("groups").tBodies[0].rows].slice(15).forEach(tr => tr.remove());
-  get("groups-note").textContent = $("groups-note").textContent.replace(/The first \S+ of/, "The first 15 of");
+  get("groups-note").textContent = $("groups-note").textContent.replace(/ Click a group .*/, "");
+  if ($("groups").tBodies[0].rows.length > 15) get("groups-found").textContent = $("groups-found").textContent.replace(/^All (\S+) groups$/, "The first 15 of $1 groups").replace(/The first \S+ (of|are)/, "The first 15 $1").replace(/(match[^.]*)$/, "$1. The first 15 are listed");
+  if ($("group-search").value.trim()) get("groups-found").textContent = `Search for "${$("group-search").value.trim()}": ${get("groups-found").textContent}`;
   // The column with the ticks
   for (const tr of page.querySelectorAll("#clients tr")) tr.lastElementChild.remove();
-  page.querySelectorAll("details:not([open]), script, dialog, #tip, #controls, #progress, #empty, #error, #search, header .row, link").forEach(e => e.remove());
+  page.querySelectorAll("details:not([open]), script, dialog, #tip, #controls, #progress, #empty, #error, #search, #group-search, header .row, link").forEach(e => e.remove());
   page.querySelectorAll("button.link").forEach(e => e.replaceWith(e.textContent));
   get("size").after(el("p", { class: "muted" }, `${full.format(state.view.trials)} trials, level ${levelName(s.level)}, seed ${s.seed}${s.importance_sampling ? ", importance sampling" : ""}. Saved ${new Date().toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" })}`));
   page.querySelector("title").textContent = `${state.portfolio.name}: credit portfolio report`;
@@ -980,7 +1060,7 @@ $("slider").oninput = () => {
 };
 $("latest").onclick = () => { selected = null; refresh(); };
 $("rank").onchange = refresh;
-$("search").oninput = refresh;
+$("search").oninput = $("group-search").oninput = refresh;
 $("log").onchange = $("part").onchange = draw;
 $("report").onclick = report;
 $("csv").onclick = () => {
@@ -989,9 +1069,10 @@ $("csv").onclick = () => {
   save(fileName("clients.csv"), `/api/clients.csv?${query}`);
 };
 document.addEventListener("click", e => { const link = e.target.closest?.("[data-client]"); if (link) openClient(link.dataset.client); });
+document.addEventListener("click", e => { const link = e.target.closest?.("[data-group]"); if (link) openGroup(link.dataset.group); });
 $("client-close").onclick = () => $("client").close();
 $("client").onclick = e => { if (e.target === $("client")) $("client").close(); };
-$("client").onclose = () => { client = null; hideTip(); };
+$("client").onclose = () => { client = group = null; hideTip(); };
 $("scenario-form").oninput = drawChanges;
 $("scenario-form").onsubmit = e => {
   e.preventDefault();

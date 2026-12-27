@@ -82,6 +82,8 @@ MAX_RELATED = 10
 """Clients with the highest correlation listed per client"""
 MAX_MEMBERS = 50
 """Most other clients of its risk group listed per client"""
+MAX_CORRELATED_GROUPS = 200
+"""Risk groups with the highest correlation listed per risk group"""
 MAX_POINTS = 3_000
 """Most clients in the chart of risk against size"""
 
@@ -223,7 +225,7 @@ class _Stopped(Exception):
 
 
 def client_filter(search: str) -> re.Pattern[str] | None:
-    """Pattern of the client ids of a search, upper and lower case are the same.
+    """Pattern of the ids of clients or risk groups of a search, upper and lower case are the same.
 
     `*` stands for any characters and `?` for a single one. A search without them finds all ids
     that contain it.
@@ -291,7 +293,9 @@ class Session:
                 self._expected_loss = portfolio.borrower_expected_loss
                 self._value = portfolio.borrower_value
                 self._deviation = np.sqrt(np.diag(portfolio.correlation))
-                self._groups, self._group = np.unique(portfolio.borrower_risk_group, return_inverse=True)
+                self._groups = portfolio.risk_group_ids
+                index = {g: i for i, g in enumerate(self._groups)}
+                self._group = np.array([index[g] for g in portfolio.borrower_risk_group])
                 self._reset(self.settings)
 
     def load_csv(self, contents: Mapping[str, str], name: str = "Portfolio") -> None:
@@ -562,12 +566,19 @@ class Session:
     # State for the page
 
     def state(
-        self, trials: int | None = None, rank: str = "contribution", search: str = "", client: str | None = None
+        self,
+        trials: int | None = None,
+        rank: str = "contribution",
+        search: str = "",
+        client: str | None = None,
+        group_search: str = "",
+        group: str | None = None,
     ) -> dict[str, Any]:
         """Everything the page shows, as of the snapshot closest to `trials` (default: the last).
 
         The clients are the first ones by `rank` out of those that match `search`, see
         `client_filter`. `client` is the id of the one to show the details of.
+        `group_search` and `group` are the same for the risk groups.
         """
         with self._lock:
             cfg, pf, history, sim, edges = self.settings, self.portfolio, self.history, self._sim, self._edges
@@ -605,9 +616,11 @@ class Session:
                 "details_trials": snapshot.details.trials if snapshot.details else 0,
                 "final": snapshot.final,
                 "measures": [m.to_json() for m in snapshot.measures],
-                **self._sources(snapshot),
+                "sources": self._sources(snapshot),
+                **self._risk_groups(snapshot, client_filter(group_search)),
                 "points": self._points(snapshot),
                 "client": self._client(snapshot, client) if client in self._ids else None,
+                "group": self._risk_group(snapshot, group) if group in self._groups else None,
             }
         out["view"] = view | self._histograms(sim, snapshot, edges)
         return out
@@ -667,7 +680,7 @@ class Session:
                 columns["incremental_var_error"] = snapshot.details.incremental_error
             columns |= {"expected_loss": self._expected_loss, "current_value": self._value}
             found = self._found(snapshot, rank, client_filter(search))
-            ids, groups = self._ids, self._groups[self._group]
+            ids, groups = self._ids, [self._groups[g] for g in self._group.tolist()]
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow(["borrower_id", "risk_group", *columns])
@@ -676,37 +689,74 @@ class Session:
             writer.writerow([ids[b], groups[b], *("" if x is None else x for x in values)])
         return out.getvalue()
 
-    def _sources(self, snapshot: Snapshot) -> dict[str, Any]:
-        """Expected shortfall by source of risk and by risk group.
+    def _sources(self, snapshot: Snapshot) -> dict[str, Any] | None:
+        """Expected shortfall by source of risk.
 
         The sources are the baseline and the risk factors (see `Simulation.factor_contributions`),
         and the rest: the losses that the factors do not explain, due to single clients and their
         risk groups.
         """
-        risk, value, details = snapshot.contributions, self._value, snapshot.details
+        details = snapshot.details
+        if not details:
+            return None
+        by_factor, baseline = details.factors.sum(axis=0), float(details.baseline.sum())
+        return {
+            "baseline": baseline,
+            "factors": by_factor.tolist(),
+            "specific": float(snapshot.contributions.sum()) - baseline - float(by_factor.sum()),
+            "factor_mean": (details.factor_mean / self._deviation).tolist(),
+        }
+
+    def _group_rows(self, snapshot: Snapshot) -> list[dict[str, Any]]:
+        """Sums over the clients of every risk group"""
+        size = np.bincount(self._group).tolist()
+        risk, value = (np.bincount(self._group, x).tolist() for x in (snapshot.contributions, self._value))
+        return [
+            {"id": name, "clients": n, "contribution": r, "value": v} for name, n, r, v in zip(self._groups, size, risk, value)
+        ]
+
+    def _risk_groups(self, snapshot: Snapshot, pattern: re.Pattern[str] | None) -> dict[str, Any]:
+        """The risk groups with the most risk out of those that match"""
+        found = [g for g in self._group_rows(snapshot) if pattern is None or pattern.match(g["id"])]
+        found.sort(key=lambda g: -g["contribution"])
+        return {
+            "groups": found[:MAX_GROUPS],
+            "groups_found": len(found),
+            "groups_found_contribution": sum(g["contribution"] for g in found),
+        }
+
+    def _risk_group(self, snapshot: Snapshot, group: str) -> dict[str, Any]:
+        """Everything about one risk group"""
+        assert self.portfolio is not None
+        index = self._groups.index(group)
+        members = np.flatnonzero(self._group == index)
+        members = members[np.argsort(-snapshot.contributions[members], kind="stable")]
+        rows, columns, details = self._group_rows(snapshot), self._columns(snapshot), snapshot.details
+        correlation = self.portfolio.risk_group_correlation(group)
+        order = [g for g in np.argsort(-correlation, kind="stable").tolist() if g != index]
         sources = None
         if details:
-            by_factor, baseline = details.factors.sum(axis=0), float(details.baseline.sum())
+            factors, baseline = details.factors[members], float(details.baseline[members].sum())
+            # Factors without any weight in the group are left out
             sources = {
                 "baseline": baseline,
-                "factors": by_factor.tolist(),
-                "specific": float(risk.sum()) - baseline - float(by_factor.sum()),
-                "factor_mean": (details.factor_mean / self._deviation).tolist(),
+                "factors": [{"factor": k, "risk": float(factors[:, k].sum())} for k in np.flatnonzero(factors.any(axis=0)).tolist()],
+                "specific": rows[index]["contribution"] - baseline - float(factors.sum()),
             }
-        size = np.bincount(self._group)
-        group_risk, group_value = np.bincount(self._group, risk), np.bincount(self._group, value)
-        order = np.argsort(-group_risk, kind="stable")[:MAX_GROUPS].tolist()
         return {
-            "sources": sources,
-            "groups": [
-                {
-                    "id": str(self._groups[g]),
-                    "clients": int(size[g]),
-                    "contribution": float(group_risk[g]),
-                    "value": float(group_value[g]),
-                }
-                for g in order
+            **rows[index],
+            "position": 1 + sum(g["contribution"] > rows[index]["contribution"] for g in rows),
+            "expected_loss": float(self._expected_loss[members].sum()),
+            "members": [
+                {"id": self._ids[b]} | {name: None if c is None else _finite(c[b]) for name, c in columns.items()}
+                for b in members.tolist()
             ],
+            "related": [rows[g] | {"correlation": float(correlation[g])} for g in order[:MAX_CORRELATED_GROUPS]],
+            "sources": sources,
+            "worst": {
+                "portfolio": details.worst.tolist(),
+                "loss": details.worst_clients[:, members].sum(axis=1).tolist(),
+            } if details else None,
         }
 
     def _points(self, snapshot: Snapshot) -> dict[str, Any]:
@@ -742,7 +792,7 @@ class Session:
             return [
                 {
                     "id": self._ids[i],
-                    "risk_group": str(self._groups[self._group[i]]),
+                    "risk_group": self._groups[self._group[i]],
                     "correlation": float(correlation[i]),
                     "contribution": float(snapshot.contributions[i]),
                     "value": float(self._value[i]),
@@ -775,7 +825,7 @@ class Session:
                 }
                 for k, (p, v) in enumerate(zip(np.asarray(data.transition_probabilities), valuations))
             ],
-            "worst": {"portfolio": details.worst.tolist(), "client": details.worst_clients[:, b].tolist()} if details else None,
+            "worst": {"portfolio": details.worst.tolist(), "loss": details.worst_clients[:, b].tolist()} if details else None,
         }
 
     def _histograms(self, sim: Simulation, snapshot: Snapshot, edges: NDArray[np.float64]) -> dict[str, Any]:
@@ -815,7 +865,9 @@ class _Handler(BaseHTTPRequestHandler):
                 trials = int(query["trials"]) if "trials" in query else None
                 rank, search = query.get("rank", "contribution"), query.get("search", "")
                 if url.path == "/api/state":
-                    self._json(200, session.state(trials, rank, search, query.get("client")))
+                    self._json(200, session.state(
+                        trials, rank, search, query.get("client"), query.get("group_search", ""), query.get("group")
+                    ))
                 else:
                     self._send(200, session.clients_csv(trials, rank, search).encode(), "text/csv; charset=utf-8")
             except ValueError as e:

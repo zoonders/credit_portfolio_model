@@ -315,6 +315,11 @@ impl Portfolio {
         Ok(py.detach(|| self.0.portfolio.asset_correlation(index)).to_vec().into_pyarray(py))
     }
 
+    fn risk_group_correlation<'py>(&self, py: Python<'py>, id: &str) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let index = self.0.risk_groups.iter().position(|x| x == id).ok_or_else(|| PyValueError::new_err(format!("unknown risk group {id}")))?;
+        Ok(py.detach(|| self.0.portfolio.risk_group_correlation(index)).to_vec().into_pyarray(py))
+    }
+
     #[pyo3(signature = (*, scale = None, factor_shift = None, downgrade = 0))]
     fn scenario(
         &self,
@@ -352,6 +357,11 @@ impl Portfolio {
     #[getter]
     fn borrower_ids(&self) -> Vec<String> {
         self.0.ids.clone()
+    }
+
+    #[getter]
+    fn risk_group_ids(&self) -> Vec<String> {
+        self.0.risk_groups.clone()
     }
 
     #[getter]

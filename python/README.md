@@ -138,7 +138,13 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
   trial of the tail, the expected loss of a client given the factors is compared with the baseline, and the difference
   is split between its factors in proportion to weight times factor. A factor that moved against the loss gets a
   negative part
-* "Risk by risk group" sums up the contributions of the clients of a group, whatever they come from
+* "Risk by risk group" sums up the contributions of the clients of a group, whatever they come from. The search looks
+  through all groups, like the one of the clients below
+* Click a risk group to see all of its clients, its total risk contribution, expected loss and value, where its risk comes
+  from, its losses in the 30 worst trials and its correlation with the other groups. This is the correlation of the asset
+  values of the groups, the sums over their clients weighted with the current value (`Portfolio.risk_group_correlation`).
+  It follows from `r2`, `eps` and the risk factors without simulation. The incremental VaR of clients does not add up to
+  the one of the group: "What if it is removed" simulates the portfolio without the whole group
 * The top clients are ranked by their contribution to the expected shortfall, or by incremental VaR, expected loss or
   current value. The search looks through all clients: `*` stands for any characters and `?` for a single one, without
   them it finds all ids that contain the text. "Download csv" saves all clients, or those that match the search

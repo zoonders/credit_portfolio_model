@@ -141,6 +141,43 @@ fn asset_correlation_matches_simulated_ratings() {
 }
 
 #[test]
+fn risk_group_correlation_combines_the_borrowers() {
+    use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
+    let portfolio = |values: [f64; 5]| {
+        let mut pf = Portfolio::new(ndarray::array![[1.0, 0.4], [0.4, 2.0]]);
+        let data = [(0, [1.0, 0.0], 0.5, 0.6), (0, [0.3, 0.9], 0.3, 0.4), (0, [0.0, 1.0], 0.6, 0.0), (1, [-0.5, 0.2], 0.7, 0.5), (2, [0.2, 1.0], 0.2, 0.9)];
+        for group in 0..3 {
+            let mut rg = RiskGroup::new();
+            for ((_, weights, rho, eps), value) in data.iter().zip(values).filter(|(d, _)| d.0 == group) {
+                let mut b = Borrower::new(weights.to_vec(), 0, *rho, *eps, vec![0.5, 0.5]);
+                b.add_exposure(Exposure::new(vec![value, 0.0]));
+                rg.add_borrower(b);
+            }
+            pf.add_risk_group(rg);
+        }
+        pf
+    };
+    let group = [0, 0, 0, 1, 2];
+    // The same weights without any value
+    for (values, weights) in [([3.0, 1.0, 2.0, 5.0, 7.0], [3.0, 1.0, 2.0, 5.0, 7.0]), ([0.0; 5], [1.0; 5])] {
+        let pf = portfolio(values);
+        let correlation: Vec<_> = (0..5).map(|b| pf.asset_correlation(b)).collect();
+        let covariance = |g: usize, h: usize| -> f64 {
+            let pairs = (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).filter(|&(a, b)| group[a] == g && group[b] == h);
+            pairs.map(|(a, b)| weights[a] * weights[b] * correlation[a][b]).sum()
+        };
+        for g in 0..3 {
+            let result = pf.risk_group_correlation(g);
+            assert_eq!(result[g], 1.0);
+            for h in 0..3 {
+                let expected = covariance(g, h) / (covariance(g, g) * covariance(h, h)).sqrt();
+                assert!((result[h] - expected).abs() < 1e-12, "{g} {h}: {} instead of {expected}", result[h]);
+            }
+        }
+    }
+}
+
+#[test]
 fn many_small_borrowers_have_systematic_risk_only() {
     use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
     let mut pf = Portfolio::new(ndarray::array![[1.0]]);
