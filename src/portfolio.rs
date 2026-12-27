@@ -409,7 +409,7 @@ pub struct Contributions {
 /// tail.
 ///
 /// `ES_b` is the sum of the baseline, the parts of the factors and a rest, which is due to the
-/// borrower itself and its risk group.
+/// borrower itself and its risk group (see [`Portfolio::risk_group_contributions`]).
 pub struct FactorContributions {
     /// Mean of every (correlated) risk factor in the tail
     pub factor_mean: Array1<f64>,
@@ -1009,6 +1009,112 @@ impl Portfolio {
         (Array1::from(values), Array1::from(errors))
     }
 
+    /// The tail at `level` and at most about `max_trials` trials spread evenly over it
+    fn tail_sample(cfg: &SimulationConfig, sim: &Simulation, level: f64, max_trials: usize) -> (TailSplit, Vec<usize>) {
+        assert_eq!(sim.losses.len(), cfg.num_trials, "Simulation does not match the configuration");
+        let split = sim.distribution().tail_split(level);
+        let tail: Vec<usize> = (0..sim.losses.len()).filter(|&t| split.indicator(sim.losses[t]) > 0.0).collect();
+        let step = tail.len().div_ceil(max_trials.max(1)).max(1);
+        (split, tail.into_iter().step_by(step).collect())
+    }
+
+    /// Expected loss of borrower `b` if its asset value is normal with this mean and deviation
+    fn expected_loss_given(&self, std_normal: &Normal, b: usize, mean: f64, deviation: f64) -> f64 {
+        let (fl, deviation) = (&self.flat, deviation.max(1e-12));
+        let l = &fl.losses[fl.loss_start[b]..fl.loss_start[b + 1]];
+        let steps = fl.profiles.get(fl.params[b].profile as usize).iter().zip(l.windows(2));
+        l[0] + steps.map(|(c, l)| (l[1] - l[0]) * std_normal.cdf((mean - c) / deviation)).sum::<f64>()
+    }
+
+    /// What the common variables of the risk groups add to the expected shortfall contributions at
+    /// `level`, per borrower in portfolio order. `sim` must be the result of [`Portfolio::run`] with
+    /// the same `cfg`.
+    ///
+    /// It is the expected loss of the borrower given the risk factors and the variable of its group,
+    /// minus the one given the risk factors only, averaged over the tail. Together with
+    /// [`FactorContributions`] this splits `ES_b` into the baseline, the risk factors, the risk
+    /// group and a rest due to the borrower alone. The only borrower of a group has nothing in
+    /// common with others, so its group adds nothing.
+    ///
+    /// At most about `max_trials` trials, the same as in [`Portfolio::factor_contributions`], are
+    /// evaluated. The random numbers of their chunks are drawn again.
+    pub fn risk_group_contributions(&self, cfg: &SimulationConfig, sim: &Simulation, level: f64, max_trials: usize) -> Array1<f64> {
+        /// Parts of the chunks that are summed up in parallel, fixed for a reproducible result
+        const PARTS: usize = 32;
+
+        let (split, tail) = Self::tail_sample(cfg, sim, level, max_trials);
+        let chunk_size = cfg.chunk_size.max(1);
+        let batch = self.batch_size().min(chunk_size);
+        let rngs = Self::chunk_rngs(cfg.seed, cfg.first_chunk, cfg.num_trials.div_ceil(chunk_size));
+        let (k, fl) = (self.risk_factors, &self.flat);
+        let std_normal = Normal::standard();
+        let chunks: Vec<&[usize]> = tail.chunk_by(|a, b| a / chunk_size == b / chunk_size).collect();
+
+        let sums: Vec<(f64, Vec<f64>)> = chunks
+            .par_chunks(chunks.len().div_ceil(PARTS).max(1))
+            .map(|chunks| {
+                let (mut total, mut sums) = (0.0, vec![0.0; self.num_borrower]);
+                let (mut n, mut e1, mut e2) = (vec![0.0; k], vec![0.0; batch], vec![0.0; batch]);
+                for trials in chunks {
+                    let chunk = trials[0] / chunk_size;
+                    let (mut rng_sys, mut rng_idio) = rngs[chunk].clone();
+                    let mut rng_idio = NormalRng::from_rng(&mut rng_idio);
+                    // Position in the chunk, weight and systematic factors of the trials
+                    let mut drawn = 0;
+                    let wanted: Vec<(usize, f64, Vec<f64>)> = trials
+                        .iter()
+                        .map(|&t| {
+                            let i = t % chunk_size;
+                            while drawn <= i {
+                                n.iter_mut().for_each(|x| *x = normal(&mut rng_sys));
+                                drawn += 1;
+                            }
+                            let ratio = cfg.shift.as_ref().map_or(1.0, |s| s.apply(i, &mut n));
+                            let f: Vec<f64> = (0..k).map(|r| (0..=r).map(|m| self.lower[[r, m]] * n[m]).sum()).collect();
+                            let y = fl.combo_start.windows(2).map(|c| (c[0]..c[1]).map(|j| fl.combo_w[j] * f[fl.combo_idx[j]]).sum()).collect();
+                            (i, ratio * split.indicator(sim.losses[t]), y)
+                        })
+                        .collect();
+                    total += wanted.iter().map(|w| w.1).sum::<f64>();
+
+                    // The same order of the random numbers as in `idiosyncratic`
+                    let len = chunk_size.min(cfg.num_trials - chunk * chunk_size);
+                    let mut rest = &wanted[..];
+                    let mut start = 0;
+                    while !rest.is_empty() {
+                        let end = (start + batch).min(len);
+                        let (here, later) = rest.split_at(rest.partition_point(|w| w.0 < end));
+                        for gs in fl.group_start.windows(2) {
+                            if gs[1] - gs[0] > 1 {
+                                rng_idio.fill(&mut e2[..end - start]);
+                            }
+                            for b in gs[0]..gs[1] {
+                                rng_idio.fill(&mut e1[..end - start]);
+                                let p = &fl.params[b];
+                                if p.c2 == 0.0 {
+                                    continue;
+                                }
+                                for (i, weight, y) in here {
+                                    let mean = p.sqrt_rho * y[p.combo as usize];
+                                    let given_group = self.expected_loss_given(&std_normal, b, mean + p.c2 * e2[i - start], p.c1);
+                                    sums[b] += weight * (given_group - self.expected_loss_given(&std_normal, b, mean, p.c1.hypot(p.c2)));
+                                }
+                            }
+                        }
+                        (rest, start) = (later, end);
+                    }
+                }
+                (total, sums)
+            })
+            .collect();
+        let total: f64 = sums.iter().map(|s| s.0).sum();
+        let mut out = Array1::zeros(self.num_borrower);
+        for (_, s) in sums {
+            out += &(Array1::from(s) / total);
+        }
+        out
+    }
+
     /// Split of the expected shortfall contributions at `level` by risk factor, see
     /// [`FactorContributions`]. `sim` must be the result of [`Portfolio::run`] with the same `cfg`.
     ///
@@ -1023,10 +1129,7 @@ impl Portfolio {
         /// Parts of the tail that are summed up in parallel, fixed for a reproducible result
         const PARTS: usize = 32;
 
-        assert_eq!(sim.losses.len(), cfg.num_trials, "Simulation does not match the configuration");
-        let split = sim.distribution().tail_split(level);
-        let tail: Vec<usize> = (0..sim.losses.len()).filter(|&t| split.indicator(sim.losses[t]) > 0.0).collect();
-        let tail: Vec<usize> = tail.iter().copied().step_by(tail.len().div_ceil(max_trials.max(1)).max(1)).collect();
+        let (split, tail) = Self::tail_sample(cfg, sim, level, max_trials);
         let chunk_size = cfg.chunk_size.max(1);
         let rngs = Self::chunk_rngs(cfg.seed, cfg.first_chunk, cfg.num_trials.div_ceil(chunk_size));
         let (k, fl) = (self.risk_factors, &self.flat);
@@ -1035,10 +1138,7 @@ impl Portfolio {
         // Expected loss of borrower `b` given its systematic factor `y`
         let expected = |b: usize, y: f64| {
             let p = &fl.params[b];
-            let own = p.c1.hypot(p.c2).max(1e-12);
-            let l = &fl.losses[fl.loss_start[b]..fl.loss_start[b + 1]];
-            let steps = fl.profiles.get(p.profile as usize).iter().zip(l.windows(2));
-            l[0] + steps.map(|(c, l)| (l[1] - l[0]) * std_normal.cdf((p.sqrt_rho * y - c) / own)).sum::<f64>()
+            self.expected_loss_given(&std_normal, b, p.sqrt_rho * y, p.c1.hypot(p.c2))
         };
         let baseline: Vec<f64> = (0..self.num_borrower).into_par_iter().map(|b| expected(b, 0.0)).collect();
         let size = fl.params.iter().map(|p| entries(p).len()).sum();

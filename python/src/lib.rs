@@ -635,6 +635,14 @@ impl Simulation {
         Ok((borrower, result.baseline.to_vec().into_pyarray(py), result.factor_mean.to_vec().into_pyarray(py)))
     }
 
+    #[pyo3(signature = (level, *, max_trials = 2_000))]
+    fn risk_group_contributions<'py>(&self, py: Python<'py>, level: f64, max_trials: usize) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        check_level("level", level)?;
+        check(max_trials > 0, || "max_trials must be positive".into())?;
+        let result = py.detach(|| self.model.portfolio.risk_group_contributions(&self.cfg, &self.result, level, max_trials));
+        Ok(result.to_vec().into_pyarray(py))
+    }
+
     fn trial_losses<'py>(&self, py: Python<'py>, trials: PyArrayLike1<'_, i64, AllowTypeChange>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let total = self.cfg.num_trials;
         let index = |&t: &i64| usize::try_from(t).ok().filter(|t| *t < total).ok_or_else(|| PyValueError::new_err(format!("trial {t} is not one of the {total} trials")));

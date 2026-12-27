@@ -127,6 +127,8 @@ class Details:
     """Contributions of the risk factors (columns) to the expected shortfall per borrower (rows)"""
     baseline: NDArray[np.float64]
     """Expected loss with average risk factors per borrower"""
+    group: NDArray[np.float64]
+    """Contribution of its risk group to the expected shortfall per borrower"""
     migrations: NDArray[np.float64]
     """Probabilities of the rating classes (columns) in the tail per borrower (rows)"""
     worst: NDArray[np.float64]
@@ -457,6 +459,7 @@ class Session:
                 factor_mean=factor_mean,
                 factors=factors,
                 baseline=baseline,
+                group=sim.risk_group_contributions(self.settings.level),
                 migrations=_probabilities(self._migrations),
                 worst=sim.losses[worst],
                 worst_clients=sim.trial_losses(worst),
@@ -693,17 +696,18 @@ class Session:
         """Expected shortfall by source of risk.
 
         The sources are the baseline and the risk factors (see `Simulation.factor_contributions`),
-        and the rest: the losses that the factors do not explain, due to single clients and their
-        risk groups.
+        the risk groups (see `Simulation.risk_group_contributions`), and the rest, which is due to
+        single clients.
         """
         details = snapshot.details
         if not details:
             return None
-        by_factor, baseline = details.factors.sum(axis=0), float(details.baseline.sum())
+        by_factor, baseline, group = details.factors.sum(axis=0), float(details.baseline.sum()), float(details.group.sum())
         return {
             "baseline": baseline,
             "factors": by_factor.tolist(),
-            "specific": float(snapshot.contributions.sum()) - baseline - float(by_factor.sum()),
+            "group": group,
+            "specific": float(snapshot.contributions.sum()) - baseline - float(by_factor.sum()) - group,
             "factor_mean": (details.factor_mean / self._deviation).tolist(),
         }
 
@@ -737,11 +741,13 @@ class Session:
         sources = None
         if details:
             factors, baseline = details.factors[members], float(details.baseline[members].sum())
+            common = float(details.group[members].sum())
             # Factors without any weight in the group are left out
             sources = {
                 "baseline": baseline,
                 "factors": [{"factor": k, "risk": float(factors[:, k].sum())} for k in np.flatnonzero(factors.any(axis=0)).tolist()],
-                "specific": rows[index]["contribution"] - baseline - float(factors.sum()),
+                "group": common,
+                "specific": rows[index]["contribution"] - baseline - float(factors.sum()) - common,
             }
         return {
             **rows[index],
@@ -816,7 +822,10 @@ class Session:
             ],
             "r2": data.r2,
             "baseline": float(details.baseline[b]) if details else None,
-            "specific": float(snapshot.contributions[b] - details.baseline[b] - details.factors[b].sum()) if details else None,
+            "group": float(details.group[b]) if details else None,
+            "specific": float(snapshot.contributions[b] - details.baseline[b] - details.factors[b].sum() - details.group[b])
+            if details
+            else None,
             "ratings": [
                 {
                     "probability": float(p),

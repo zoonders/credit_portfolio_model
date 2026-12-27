@@ -227,6 +227,16 @@ def test_factor_contributions(sample):
         sim.factor_contributions(0.99, max_trials=0)
 
 
+def test_risk_group_contributions(sample):
+    sim = sample.simulate(100_000, seed=1)
+    group = sim.risk_group_contributions(0.99)
+    split, baseline, _ = sim.factor_contributions(0.99)
+    assert group.shape == (12,)
+    assert 0 < group.sum() < sim.expected_shortfall(0.99) - baseline.sum() - split.sum()
+    with pytest.raises(ValueError, match="max_trials"):
+        sim.risk_group_contributions(0.99, max_trials=0)
+
+
 def test_incremental_value_at_risk_can_be_stopped():
     sim = cpm.Portfolio.synthetic().simulate(300_000)
     shares = []

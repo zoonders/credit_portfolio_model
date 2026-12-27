@@ -50,6 +50,8 @@ dict(zip(sim.borrower_ids, sim.incremental_value_at_risk(0.99)))
 
 # What the risk factors add to the expected shortfall, one row per borrower and one column per factor
 by_factor, baseline, factor_mean = sim.factor_contributions(0.99)
+# What the common risk driver of its risk group adds per borrower. The rest is due to the borrower alone
+by_group = sim.risk_group_contributions(0.99)
 ```
 
 Or build it in Python:
@@ -133,11 +135,13 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
 * The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one,
   and choose "Only the tail" to zoom into the losses beyond the 95% value at risk. A table below
   the chart, closed at first, lists value at risk and expected shortfall at several levels
-* "Risk by factor" splits the expected shortfall into a baseline (the expected loss with all risk factors at their
-  average), what the factors add in the worst trials, and a rest due to single clients and their risk groups. In every
-  trial of the tail, the expected loss of a client given the factors is compared with the baseline, and the difference
-  is split between its factors in proportion to weight times factor. A factor that moved against the loss gets a
-  negative part
+* "Where the risk comes from" is a waterfall from zero to the expected shortfall: a baseline (the expected loss with all
+  risk factors at their average), what the factors add in the worst trials, what the risk groups add, and a rest due to
+  single clients. Clients and risk groups have the same waterfall in their details. In every trial of the tail, the
+  expected loss of a client given the factors is compared with the baseline, and the difference is split between its
+  factors in proportion to weight times factor. A factor that moved against the loss gets a negative part. The part of
+  the risk group is the further change if the common risk driver of the group is known, too. It is zero for the only
+  client of a group. The 8 factors with the largest parts are shown, the others are summed up
 * "Risk by risk group" sums up the contributions of the clients of a group, whatever they come from. The search looks
   through all groups, like the one of the clients below
 * Click a risk group to see all of its clients, its total risk contribution, expected loss and value, where its risk comes
@@ -165,7 +169,7 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
     * The error of a change comes from 20 parts of the trials. It is left out with less than 5 trials beyond the VaR
       in each of them
 * "Save report" saves the page as a single html file, which needs neither the server nor internet access
-* While the simulation runs, the contributions are estimates, and the incremental VaR, the risk by factor and the worst
+* While the simulation runs, the contributions are estimates, and the incremental VaR, the sources of the risk and the worst
   trials are updated only now and then. All of them are updated after the last trial. This needs extra simulations of the same trials, so a run takes four to
   five times as long as `simulate` alone
 * The results are those of `simulate` with the same seed and `chunk_size=1_000`

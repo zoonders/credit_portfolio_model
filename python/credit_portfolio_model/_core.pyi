@@ -268,6 +268,15 @@ class Simulation:
         At most about `max_trials` trials, spread evenly over the tail, are evaluated.
         """
 
+    def risk_group_contributions(self, level: float, *, max_trials: int = 2_000) -> NDArray[np.float64]:
+        """What the common risk driver of its risk group adds to `es_contributions`, per borrower.
+
+        It is the additional expected loss in the trials beyond `level` if not only the risk factors
+        are known, but also the risk driver of the group. The rest of `es_contributions`, after
+        this and `factor_contributions`, is due to the borrower alone. It is 0 for the only borrower
+        of a group. At most about `max_trials` trials, spread evenly over the tail, are evaluated.
+        """
+
     def trial_losses(self, trials: ArrayLike) -> NDArray[np.float64]:
         """Loss of every borrower in single trials: one row per trial index, one column per borrower.
 

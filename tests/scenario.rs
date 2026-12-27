@@ -86,6 +86,57 @@ fn factor_contributions_split_the_systematic_risk() {
 }
 
 #[test]
+fn risk_group_contributions_split_the_specific_risk() {
+    // Batches, a last chunk that is not full and importance sampling
+    let pf = small();
+    for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
+        let mut cfg = SimulationConfig::new(200_300, 2_500, 1);
+        cfg.shift = shift;
+        let sim = pf.run(&cfg);
+        // No effect on average
+        let all = pf.risk_group_contributions(&cfg, &sim, 1e-9, usize::MAX);
+        assert!(all.iter().zip(borrowers(&pf)).all(|(x, b)| x.abs() < 0.01 * b.losses()[7]), "{all}");
+        let tail = pf.risk_group_contributions(&cfg, &sim, 0.99, usize::MAX);
+        let part = pf.risk_group_contributions(&cfg, &sim, 0.99, 500);
+        let factors = pf.factor_contributions(&cfg, &sim, 0.99, usize::MAX);
+        let specific = pf.es_contributions(&cfg, &sim, 0.99).expected_shortfall - factors.baseline.sum() - factors.borrower.sum();
+        assert!(tail.sum() > 0.0 && tail.sum() < specific, "{} of {specific}", tail.sum());
+        assert!((part.sum() - tail.sum()).abs() < 0.2 * specific, "{} instead of {}", part.sum(), tail.sum());
+        let mut b = 0;
+        for rg in pf.iter_risk_group() {
+            assert!(rg.num_borrower() > 1 || tail[b] == 0.0);
+            b += rg.num_borrower();
+        }
+    }
+}
+
+#[test]
+fn risk_groups_explain_everything_without_own_risk() {
+    use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
+    // With `eps = 1` the loss is known given the factors and the group variable
+    let mut pf = Portfolio::new(ndarray::array![[1.0]]);
+    for size in [2, 3, 1] {
+        let mut rg = RiskGroup::new();
+        for i in 0..size {
+            let mut b = Borrower::new(vec![1.0], 0, 0.3, 1.0, vec![0.9, 0.1]);
+            b.add_exposure(Exposure::new(vec![1.0 + i as f64, 0.0]));
+            rg.add_borrower(b);
+        }
+        pf.add_risk_group(rg);
+    }
+    let cfg = SimulationConfig::new(20_300, 1_000, 1);
+    let sim = pf.run(&cfg);
+    let factors = pf.factor_contributions(&cfg, &sim, 0.95, usize::MAX);
+    let groups = pf.risk_group_contributions(&cfg, &sim, 0.95, usize::MAX);
+    let es = pf.es_contributions(&cfg, &sim, 0.95).borrower;
+    for b in 0..5 {
+        let explained = factors.baseline[b] + factors.borrower.row(b).sum() + groups[b];
+        assert!((explained - es[b]).abs() < 1e-9, "borrower {b}: {explained} instead of {}", es[b]);
+    }
+    assert_eq!(groups[5], 0.0);
+}
+
+#[test]
 fn tail_migrations_explain_the_tail_losses() {
     let pf = small();
     for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {

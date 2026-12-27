@@ -126,7 +126,7 @@ def test_sources_of_risk(sample):
     last = session.history[-1]
     view = session.state()["view"]
     sources = view["sources"]
-    total = sources["baseline"] + sum(sources["factors"]) + sources["specific"]
+    total = sources["baseline"] + sum(sources["factors"]) + sources["group"] + sources["specific"]
     assert total == pytest.approx(last.expected_shortfall)
     assert all(m > 0 for m in sources["factor_mean"])
     groups = view["groups"]
@@ -155,7 +155,7 @@ def test_client_details(sample):
     for b, name in enumerate(sample.borrower_ids):
         c = session.state(client=name)["view"]["client"]
         assert (c["id"], c["risk_group"], c["value"]) == (name, sample.borrower_risk_group[b], sample.borrower_value[b])
-        assert c["baseline"] + sum(f["risk"] for f in c["factors"]) + c["specific"] == pytest.approx(c["contribution"])
+        assert c["baseline"] + sum(f["risk"] for f in c["factors"]) + c["group"] + c["specific"] == pytest.approx(c["contribution"])
         assert sum(r["probability"] * r["loss"] for r in c["ratings"]) == pytest.approx(c["expected_loss"])
         assert c["ratings"][c["rating"]]["loss"] == 0
         # The migrations in the tail explain the contribution
@@ -192,7 +192,8 @@ def test_risk_group_details(sample):
         for name in ("contribution", "expected_loss", "value"):
             assert sum(c[name] for c in g["members"]) == pytest.approx(g[name])
         sources = g["sources"]
-        assert sources["baseline"] + sum(f["risk"] for f in sources["factors"]) + sources["specific"] == pytest.approx(g["contribution"])
+        assert sources["baseline"] + sum(f["risk"] for f in sources["factors"]) + sources["group"] + sources["specific"] == pytest.approx(g["contribution"])
+        assert (sources["group"] == 0) == (len(members) == 1 or sample.borrower(sample.borrower_ids[members[0]]).eps == 0)
         weights = [sample.borrower(sample.borrower_ids[b]).risk_factors for b in members]
         assert [f["factor"] for f in sources["factors"]] == sorted(set().union(*weights))
         correlation = dict(zip(sample.risk_group_ids, sample.risk_group_correlation(g["id"])))

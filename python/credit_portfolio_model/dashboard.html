@@ -71,7 +71,14 @@ svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nu
 svg text.name { fill: var(--ink); stroke: var(--surface); stroke-width: 4; stroke-linejoin: round; paint-order: stroke; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-2); font-size: 13px; margin: 8px 0; }
 .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; background: var(--series); }
-.legend .second::before { background: var(--series-2); }
+.legend .second::before { background: var(--series-2); } .legend .total::before { background: var(--ink-2); }
+.fall { width: 45%; min-width: 110px; }
+.fall > div { position: relative; height: 14px; }
+.fall i { position: absolute; top: 0; height: 14px; min-width: 2px; background: var(--series); border-radius: 0 4px 4px 0; }
+.fall i.second { background: var(--series-2); border-radius: 4px 0 0 4px; } .fall i.total { background: var(--ink-2); }
+.fall u { position: absolute; top: 14px; height: 18px; width: 1px; background: var(--axis); }
+tr.sum td { font-weight: 600; }
+@media (max-width: 600px) { .waterfall .sum td:first-child { white-space: normal; } .waterfall th, .waterfall td { padding: 5px; } .fall { min-width: 80px; } }
 .cross { stroke: var(--axis); }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
 th { font-weight: 400; color: var(--ink-2); font-size: 13px; }
@@ -167,10 +174,13 @@ body.drag main { outline: 2px dashed var(--series); outline-offset: -8px; }
         </section>
         <div class="two">
           <section class="card">
-            <h2>Risk by factor</h2>
-            <div class="scroll" style="margin-top:8px"><table class="names" id="factors"></table></div>
-            <p class="note" id="factors-note">The bars show where the expected shortfall comes from. It is a baseline, the expected loss with all factors at their average, plus what the factors add in the worst trials,
-              plus losses of single clients and their risk groups that the factors do not explain. Move in the tail: average of the factor in the worst trials, in standard deviations. A negative risk means that the factor moved against the loss.</p>
+            <h2>Where the risk comes from</h2>
+            <div class="legend"><span>Adds risk</span><span class="second">Lowers risk</span><span class="total">Total</span></div>
+            <div class="scroll" style="max-height:none"><table id="factors"></table></div>
+            <p class="note">Every bar starts where the one above ends, from zero up to the expected shortfall. The baseline is the expected loss with all risk factors at their average.
+              The factors add what their moves in the worst trials cost, or lower it if they moved against the loss. The risk groups add losses that clients of the same group have together beyond the factors, and the rest is due to single clients.</p>
+            <details><summary>Show all factors as table</summary><div class="scroll"><table class="names" id="factors-table"></table></div>
+              <p class="note">Move in the tail: average of the factor in the worst trials, in standard deviations.</p></details>
           </section>
           <section class="card">
             <h2>Risk by risk group</h2>
@@ -475,12 +485,41 @@ function drawBars(target, head, rows, risks) {
   for (const tr of target.rows) { tr.cells[1].className = "plot"; tr.cells[0].title = tr.cells[0].textContent; }
 }
 
+/** Steps of the waterfall for the factors, the largest ones first. Small ones are summed up if there are many */
+function factorSteps(factors) {
+  const most = 8, sorted = factors.toSorted((a, b) => Math.abs(b.risk) - Math.abs(a.risk)), shown = sorted.length > most + 1 ? sorted.slice(0, most) : sorted, rest = sorted.slice(shown.length);
+  return [...shown.sort((a, b) => b.risk - a.risk).map(f => [`Factor ${f.factor}`, f.risk]),
+    ...(rest.length ? [[`${rest.length} others`, rest.reduce((a, f) => a + f.risk, 0)]] : [])];
+}
+
+/** Table with a waterfall in the second column: every bar starts where the previous one ends */
+function drawWaterfall(target, steps, name) {
+  const ends = [0];
+  for (const [, risk] of steps) ends.push(ends.at(-1) + risk);
+  const total = ends.at(-1), lo = Math.min(...ends), size = Math.max(...ends) - lo || 1, x = v => `${100 * (v - lo) / size}%`;
+  const share = risk => total > 0 ? shareFormat.format(risk / total) : "";
+  const bar = (kind, from, to, last) => {
+    const i = el("i", { class: kind, style: `left:${x(Math.min(from, to))};width:${100 * Math.abs(to - from) / size}%` });
+    return el("div", {}, i, ...(last ? [] : [el("u", { style: `left:${x(to)}` })]));
+  };
+  table(target, ["Source", "", "Risk", "Share"], [
+    ...steps.map(([source, risk], i) => [source, bar(risk < 0 ? "second" : "", ends[i], ends[i + 1]), amount(risk), share(risk)]),
+    [name, bar("total", 0, total, true), amount(total), share(total)]]);
+  target.classList.add("waterfall");
+  for (const tr of target.rows) tr.cells[1].className = "fall";
+  steps.forEach((_, i) => { target.tBodies[0].rows[i].title = `Sum up to here: ${amount(ends[i + 1])}`; });
+  target.tBodies[0].lastElementChild.className = "sum";
+}
+
 function drawSources(view, stats) {
   const share = x => stats.es > 0 ? shareFormat.format(x / stats.es) : "", s = view.sources;
   if (s) {
-    const factors = s.factors.map((risk, k) => ({ name: `Factor ${k}`, risk, move: s.factor_mean[k] })).sort((a, b) => b.risk - a.risk);
-    const rows = [{ name: "Baseline", risk: s.baseline }, { name: "All factors", risk: s.factors.reduce((a, b) => a + b, 0) }, { name: "Single clients", risk: s.specific }, ...factors];
-    drawBars($("factors"), ["Source", "", "Risk", "Share of risk", "Move in the tail"], rows.map(r => [r.name, amount(r.risk), share(r.risk), r.move === undefined ? "" : `${r.move < 0 ? "−" : "+"}${Math.abs(r.move).toFixed(2)} σ`]), rows.map(r => r.risk));
+    drawWaterfall($("factors"), [["Baseline", s.baseline], ...factorSteps(s.factors.map((risk, k) => ({ factor: k, risk }))), ["Risk groups", s.group], ["Single clients", s.specific]],
+      `Expected shortfall ${levelName(state.settings.level)}`);
+    if ($("factors-table").closest("details").open) {
+      table($("factors-table"), ["Factor", "Risk", "Share of risk", "Move in the tail"], s.factors.map((risk, k) => [`Factor ${k}`, amount(risk), share(risk), s.factor_mean[k]]).sort((a, b) => s.factors[b[0].slice(7)] - s.factors[a[0].slice(7)])
+        .map(([name, risk, part, move]) => [name, risk, part, `${move < 0 ? "−" : "+"}${Math.abs(move).toFixed(2)} σ`]));
+    }
   } else $("factors").replaceChildren();
   const total = state.portfolio.risk_groups, value = state.portfolio.value;
   drawBars($("groups"), ["Risk group", "", "Risk", "Share of risk", "Share of value", "Clients"],
@@ -583,6 +622,8 @@ function whatIf(ids, percent) {
   $("scenario").scrollIntoView({ behavior: "smooth" });
 }
 
+const waterfallLegend = () => el("div", { class: "legend" }, el("span", {}, "Adds risk"), el("span", { class: "second" }, "Lowers risk"), el("span", { class: "total" }, "Total"));
+
 function drawGroup(g) {
   const stats = state.history.find(s => s.trials === state.view.trials), { value, risk_groups } = state.portfolio, note = text => el("p", { class: "note" }, text);
   const share = x => stats.es > 0 ? shareFormat.format(x / stats.es) : "", times = g.contribution / stats.es / (g.value / value);
@@ -602,7 +643,7 @@ function drawGroup(g) {
   if (g.clients > 1) members.append(el("tfoot", {}, el("tr", {}, ...["Risk group", "", amount(g.contribution), share(g.contribution), "", amount(sum("expected_loss")), amount(sum("value"))].map(c => el("td", {}, c)))));
   drawBars(related, ["Risk group", "", "Correlation", "Risk contribution", "Current value", "Clients"],
     g.related.map(r => [groupLink(r.id), shareFormat.format(r.correlation), amount(r.contribution), amount(r.value), full.format(r.clients)]), g.related.map(r => r.correlation));
-  if (g.sources) table(drivers, ["Source", "Risk"], [["Baseline", amount(g.sources.baseline)], ...g.sources.factors.map(f => [`Factor ${f.factor}`, amount(f.risk)]), ["Clients and their group", amount(g.sources.specific)]]);
+  if (g.sources) drawWaterfall(drivers, [["Baseline", g.sources.baseline], ...factorSteps(g.sources.factors), ...(g.clients > 1 ? [["Risk group", g.sources.group]] : []), [g.clients > 1 ? "Single clients" : "Client itself", g.sources.specific]], "Risk contribution");
 
   const remove = el("button", { type: "button" }, "What if it is removed"), halve = el("button", { type: "button" }, "What if it is half as large"), ids = g.members.map(c => c.id);
   remove.onclick = () => whatIf(ids, 0); halve.onclick = () => whatIf(ids, 50);
@@ -615,9 +656,9 @@ function drawGroup(g) {
       note("Correlation of the asset values of the groups. The asset value of a group is the sum of those of its clients, weighted with their current value. It is computed from the model, without simulation: "
         + "groups are only correlated through the risk factors, as the common risk driver of a group (eps) is its own. The correlation of losses or defaults is usually lower."
         + (others > g.related.length ? ` The ${full.format(g.related.length)} of ${full.format(others)} groups with the highest correlation.` : ""))] : [note("There are no other risk groups.")]),
-    ...(g.sources ? [heading("Where its risk comes from"), el("div", { class: "scroll" }, drivers),
+    ...(g.sources ? [heading("Where its risk comes from"), waterfallLegend(), el("div", { class: "scroll", style: "max-height:none" }, drivers),
       note("The baseline is the expected loss of the group if all risk factors are at their average. The factors add what their moves in the tail cost, negative values lower the loss. "
-        + "The rest is due to the clients themselves and the common risk driver of the group.")] : []),
+        + (g.clients > 1 ? "The risk group adds losses that its clients have together beyond the factors, through their common risk driver (eps). The rest is due to single clients." : "The rest is due to the client itself, as there are no others in the group."))] : []),
     ...(g.worst ? [heading(`Its loss in the ${g.worst.loss.length} worst trials for the portfolio`), chart,
       note("Every bar is one trial, from the largest loss of the portfolio on the left. High bars in many of these trials mean that the group takes part in the worst outcomes. Bars below zero are gains, no bar means no loss.")] : []),
     el("div", { class: "row", style: "margin-top:16px" }, remove, halve));
@@ -625,7 +666,7 @@ function drawGroup(g) {
 }
 
 function drawClient(c) {
-  const last = c.ratings.length - 1, risk = x => x === null ? "" : amount(x), stats = state.history.find(s => s.trials === state.view.trials);
+  const last = c.ratings.length - 1, stats = state.history.find(s => s.trials === state.view.trials);
   const facts = el("div", { class: "facts" },
     fact("Risk contribution", amount(c.contribution), stats.es > 0 ? `${shareFormat.format(c.contribution / stats.es)} of the risk, number ${full.format(c.position)}` : ""),
     fact("Incremental VaR", c.incremental === null ? "not yet known" : amount(c.incremental), c.incremental_error === null ? "" : `± ${rough(Z95 * c.incremental_error)}`),
@@ -635,8 +676,8 @@ function drawClient(c) {
     fact("Rating", String(c.rating), `of 0 to ${last}, ${last} is default`),
     fact("Risk group", groupLink(c.risk_group), c.group_clients > 1 ? `${full.format(c.group_clients)} clients` : "no other clients"));
   const drivers = el("table"), ratings = el("table"), rest = percent(1 - state.settings.level);
-  table(drivers, ["Source", "Weight", "Risk"], [["Baseline", "", risk(c.baseline)], ...c.factors.map(f => [`Factor ${f.factor}`, compact(f.weight), risk(f.risk)]),
-    ["Client and its group", "", risk(c.specific)]]);
+  const alone = c.group_clients === 1, weights = c.factors.map(f => `${compact(f.weight)} for factor ${f.factor}`).join(", ");
+  if (c.specific !== null) drawWaterfall(drivers, [["Baseline", c.baseline], ...factorSteps(c.factors), ...(alone ? [] : [["Risk group", c.group]]), ["Client itself", c.specific]], "Risk contribution");
   const known = c.ratings[0].tail_probability !== null, note = text => el("p", { class: "note" }, text);
   table(ratings, ["New rating", "Probability", "In the tail", "Loss", "Risk contribution"], c.ratings.map((r, i) => [ratingName(c, i), percent(r.probability), ...(known ? [percent(r.tail_probability)] : [""]), amount(r.loss), known ? amount(r.tail_probability * r.loss || 0) : ""]));
   const [now, bad] = [c.ratings[last].probability, c.ratings[last].tail_probability], times = bad / now;
@@ -658,9 +699,10 @@ function drawClient(c) {
   showDetails(c.id, facts, ...(known ? [
       el("h3", {}, "Rating migrations, normally and in the tail"), el("div", { class: "legend" }, el("span", {}, "All trials"), el("span", { class: "second" }, `Tail (worst ${rest})`)), migrations] : [el("h3", {}, "Rating migrations")]),
     el("div", { class: "scroll" }, ratings), ...(known ? [note(migrationNote)] : []),
-    el("h3", { style: "margin-top:20px" }, "Where its risk comes from"), el("div", { class: "scroll" }, drivers),
+    ...(c.specific === null ? [] : [el("h3", { style: "margin-top:20px" }, "Where its risk comes from"), waterfallLegend(), el("div", { class: "scroll", style: "max-height:none" }, drivers),
     note("The baseline is the expected loss of the client if all risk factors are at their average. The factors add what their moves in the tail cost, negative values lower the loss. "
-      + "The rest is due to the client itself and its risk group. All rows add up to the risk contribution."),
+      + (alone ? "" : "The risk group adds losses that its clients have together beyond the factors, through their common risk driver (eps). ")
+      + `The rest is due to the client itself. Weights of the risk factors: ${weights}.`)]),
     el("h3", { style: "margin-top:20px" }, `Other clients of risk group ${c.risk_group}`), ...(others ? [clients(c.members, false),
       note(`They share a risk driver with this client in addition to the risk factors.${others > c.members.length ? ` The ${full.format(c.members.length)} of ${full.format(others)} with the largest risk contribution.` : ""} Click a client to see its details.`)]
       : [note("There are none.")]),
