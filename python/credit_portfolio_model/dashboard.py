@@ -73,7 +73,7 @@ MAX_GROWTH = 0.25
 DETAILS_GROWTH = 4
 """The incremental value at risk and the worst trials are updated when the trials grew by this factor, and at the end"""
 LEVELS = (0.95, 0.99, 0.995, 0.999, 0.9997)
-"""Levels of the tail view, besides the one of the settings"""
+"""Levels of the risk measures table, besides the one of the settings"""
 WORST_TRIALS = 30
 """Trials with the largest losses that are shown per client"""
 MAX_GROUPS = 50
@@ -151,7 +151,7 @@ class Snapshot:
     contributions: NDArray[np.float64]
     """Contributions to the expected shortfall per borrower"""
     measures: Sequence[Measures] = ()
-    """Risk measures at all levels of the tail view that the trials are enough for"""
+    """Risk measures at all levels of the table that the trials are enough for"""
     details: "Details | None" = None
     """Not updated in every snapshot"""
     final: bool = False
