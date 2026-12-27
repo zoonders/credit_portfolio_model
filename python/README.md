@@ -131,8 +131,8 @@ dashboard.serve(pf, dashboard.Settings(trials=5_000_000, level=0.99))   # runs u
   number of trials, with their 95% confidence intervals. An update takes longer the more trials there are, so the page
   updates less often then, to spend most of the time on the simulation. The slider goes back to the results after fewer trials
 * The loss distribution has a logarithmic vertical axis, so that the tail is visible. Untick "Logarithmic" for a linear one,
-  and choose "Only the tail" to zoom into the losses beyond the 95% value at risk. Below, value at risk and expected
-  shortfall are compared at several levels
+  and choose "Only the tail" to zoom into the losses beyond the 95% value at risk. A table below
+  the chart, closed at first, lists value at risk and expected shortfall at several levels
 * "Risk by factor" splits the expected shortfall into a baseline (the expected loss with all risk factors at their
   average), what the factors add in the worst trials, and a rest due to single clients and their risk groups. In every
   trial of the tail, the expected loss of a client given the factors is compared with the baseline, and the difference
