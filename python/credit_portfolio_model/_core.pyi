@@ -42,6 +42,8 @@ class Portfolio:
     @property
     def borrower_ids(self) -> list[str]: ...
     @property
+    def risk_group_ids(self) -> list[str]: ...
+    @property
     def num_borrowers(self) -> int: ...
     @property
     def num_risk_groups(self) -> int: ...
@@ -72,6 +74,13 @@ class Portfolio:
         """Correlation of the asset value of a borrower with those of all borrowers.
 
         It follows from `r2`, `eps`, the risk factors and the risk groups, without simulation.
+        """
+
+    def risk_group_correlation(self, id: str) -> NDArray[np.float64]:
+        """Correlation of the asset value of a risk group with those of all risk groups.
+
+        The asset value of a group is the sum of those of its borrowers, weighted with their current
+        value. The result is in the order of `risk_group_ids`.
         """
 
     def scenario(
@@ -212,6 +221,21 @@ class Simulation:
         their sum to get the migration probabilities in the tail.
         """
 
+    def tail_trials(self, level: float) -> NDArray[np.int64]:
+        """Indices of the trials beyond `level`, the largest loss first."""
+
+    def tail_profile(
+        self, level: float, part: ArrayLike, *, first_trial: int = 0, num_trials: int | None = None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """`tail_migrations`, and how the losses of the borrowers change over the tail.
+
+        `part` assigns all trials of the simulation to a part `0, 1, ...` of the tail, e.g. by their
+        position in `tail_trials`. It does not matter for trials outside of the tail.
+        Returns `(losses, migrations, profile, weights)`: `profile` has the (weighted) sum of the
+        losses of every borrower (rows) in every part (columns), `weights` the summed weights of the
+        trials per part. So `profile / weights` are the mean losses.
+        """
+
     def es_contributions(self, level: float, *, progress: bool = False) -> Contributions:
         """Contributions of the borrowers to the expected shortfall at `level`.
 
@@ -257,6 +281,15 @@ class Simulation:
         of every factor in the tail. What is missing up to `es_contributions` is due to the
         borrower itself and its risk group.
         At most about `max_trials` trials, spread evenly over the tail, are evaluated.
+        """
+
+    def risk_group_contributions(self, level: float, *, max_trials: int = 2_000) -> NDArray[np.float64]:
+        """What the common risk driver of its risk group adds to `es_contributions`, per borrower.
+
+        It is the additional expected loss in the trials beyond `level` if not only the risk factors
+        are known, but also the risk driver of the group. The rest of `es_contributions`, after
+        this and `factor_contributions`, is due to the borrower alone. It is 0 for the only borrower
+        of a group. At most about `max_trials` trials, spread evenly over the tail, are evaluated.
         """
 
     def trial_losses(self, trials: ArrayLike) -> NDArray[np.float64]:

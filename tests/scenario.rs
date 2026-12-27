@@ -86,6 +86,87 @@ fn factor_contributions_split_the_systematic_risk() {
 }
 
 #[test]
+fn tail_profile_covers_all_trials_of_the_tail() {
+    let pf = small();
+    for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
+        let mut cfg = SimulationConfig::new(20_300, 500, 1);
+        cfg.shift = shift;
+        let sim = pf.run(&cfg);
+        let split = sim.distribution().tail_split(0.99);
+        let tail = Portfolio::tail_trials(&sim.losses, &split);
+        assert!(tail.is_sorted_by(|&a, &b| sim.losses[a] >= sim.losses[b]));
+        assert_eq!(tail.len(), sim.losses.iter().filter(|l| split.indicator(**l) > 1e-6).count());
+        let mut part = vec![0; 20_300];
+        tail.iter().enumerate().for_each(|(i, &t)| part[t] = (i * 7 / tail.len()) as u16);
+        let (losses, migrations, profile, weights) = pf.tail_profile(&cfg, &sim.losses, &split, &part, 7);
+        let (expected, expected_migrations) = pf.tail_migrations(&cfg, &sim.losses, &split);
+        assert!(losses.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-9 * b.abs().max(1.0)));
+        assert!(migrations.iter().zip(&expected_migrations).all(|(a, b)| (a - b).abs() < 1e-9 * b.abs().max(1.0)));
+        // The same as from the losses in the single trials
+        let single = pf.trial_losses(&cfg, &tail);
+        let (mut sums, mut total) = (ndarray::Array2::<f64>::zeros((40, 7)), [0.0; 7]);
+        for (row, &t) in single.rows().into_iter().zip(&tail) {
+            let weight = split.indicator(sim.losses[t]) * sim.weights.as_ref().map_or(1.0, |w| w[t]);
+            total[usize::from(part[t])] += weight;
+            (0..40).for_each(|b| sums[[b, usize::from(part[t])]] += weight * row[b]);
+        }
+        assert!(weights.iter().zip(total).all(|(a, b)| (a - b).abs() < 1e-9 * b));
+        assert!(profile.iter().zip(&sums).all(|(a, b)| (a - b).abs() < 1e-9 * b.abs().max(1.0)));
+    }
+}
+
+#[test]
+fn risk_group_contributions_split_the_specific_risk() {
+    // Batches, a last chunk that is not full and importance sampling
+    let pf = small();
+    for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
+        let mut cfg = SimulationConfig::new(200_300, 2_500, 1);
+        cfg.shift = shift;
+        let sim = pf.run(&cfg);
+        // No effect on average
+        let all = pf.risk_group_contributions(&cfg, &sim, 1e-9, usize::MAX);
+        assert!(all.iter().zip(borrowers(&pf)).all(|(x, b)| x.abs() < 0.01 * b.losses()[7]), "{all}");
+        let tail = pf.risk_group_contributions(&cfg, &sim, 0.99, usize::MAX);
+        let part = pf.risk_group_contributions(&cfg, &sim, 0.99, 500);
+        let factors = pf.factor_contributions(&cfg, &sim, 0.99, usize::MAX);
+        let specific = pf.es_contributions(&cfg, &sim, 0.99).expected_shortfall - factors.baseline.sum() - factors.borrower.sum();
+        assert!(tail.sum() > 0.0 && tail.sum() < specific, "{} of {specific}", tail.sum());
+        assert!((part.sum() - tail.sum()).abs() < 0.2 * specific, "{} instead of {}", part.sum(), tail.sum());
+        let mut b = 0;
+        for rg in pf.iter_risk_group() {
+            assert!(rg.num_borrower() > 1 || tail[b] == 0.0);
+            b += rg.num_borrower();
+        }
+    }
+}
+
+#[test]
+fn risk_groups_explain_everything_without_own_risk() {
+    use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
+    // With `eps = 1` the loss is known given the factors and the group variable
+    let mut pf = Portfolio::new(ndarray::array![[1.0]]);
+    for size in [2, 3, 1] {
+        let mut rg = RiskGroup::new();
+        for i in 0..size {
+            let mut b = Borrower::new(vec![1.0], 0, 0.3, 1.0, vec![0.9, 0.1]);
+            b.add_exposure(Exposure::new(vec![1.0 + i as f64, 0.0]));
+            rg.add_borrower(b);
+        }
+        pf.add_risk_group(rg);
+    }
+    let cfg = SimulationConfig::new(20_300, 1_000, 1);
+    let sim = pf.run(&cfg);
+    let factors = pf.factor_contributions(&cfg, &sim, 0.95, usize::MAX);
+    let groups = pf.risk_group_contributions(&cfg, &sim, 0.95, usize::MAX);
+    let es = pf.es_contributions(&cfg, &sim, 0.95).borrower;
+    for b in 0..5 {
+        let explained = factors.baseline[b] + factors.borrower.row(b).sum() + groups[b];
+        assert!((explained - es[b]).abs() < 1e-9, "borrower {b}: {explained} instead of {}", es[b]);
+    }
+    assert_eq!(groups[5], 0.0);
+}
+
+#[test]
 fn tail_migrations_explain_the_tail_losses() {
     let pf = small();
     for shift in [None, Some(MeanShift::new(vec![0.4, -0.3, 0.2, 0.1, 0.5, -0.2]))] {
@@ -136,6 +217,43 @@ fn asset_correlation_matches_simulated_ratings() {
             let simulated = (2.0 * std::f64::consts::PI * (both - 0.25)).sin();
             assert!((simulated - correlation[b]).abs() < 0.02, "{a} {b}: {simulated} instead of {}", correlation[b]);
             assert!((pf.asset_correlation(b)[a] - correlation[b]).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn risk_group_correlation_combines_the_borrowers() {
+    use credit_portfolio_model::{exposure::Exposure, risk_group::RiskGroup};
+    let portfolio = |values: [f64; 5]| {
+        let mut pf = Portfolio::new(ndarray::array![[1.0, 0.4], [0.4, 2.0]]);
+        let data = [(0, [1.0, 0.0], 0.5, 0.6), (0, [0.3, 0.9], 0.3, 0.4), (0, [0.0, 1.0], 0.6, 0.0), (1, [-0.5, 0.2], 0.7, 0.5), (2, [0.2, 1.0], 0.2, 0.9)];
+        for group in 0..3 {
+            let mut rg = RiskGroup::new();
+            for ((_, weights, rho, eps), value) in data.iter().zip(values).filter(|(d, _)| d.0 == group) {
+                let mut b = Borrower::new(weights.to_vec(), 0, *rho, *eps, vec![0.5, 0.5]);
+                b.add_exposure(Exposure::new(vec![value, 0.0]));
+                rg.add_borrower(b);
+            }
+            pf.add_risk_group(rg);
+        }
+        pf
+    };
+    let group = [0, 0, 0, 1, 2];
+    // The same weights without any value
+    for (values, weights) in [([3.0, 1.0, 2.0, 5.0, 7.0], [3.0, 1.0, 2.0, 5.0, 7.0]), ([0.0; 5], [1.0; 5])] {
+        let pf = portfolio(values);
+        let correlation: Vec<_> = (0..5).map(|b| pf.asset_correlation(b)).collect();
+        let covariance = |g: usize, h: usize| -> f64 {
+            let pairs = (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).filter(|&(a, b)| group[a] == g && group[b] == h);
+            pairs.map(|(a, b)| weights[a] * weights[b] * correlation[a][b]).sum()
+        };
+        for g in 0..3 {
+            let result = pf.risk_group_correlation(g);
+            assert_eq!(result[g], 1.0);
+            for h in 0..3 {
+                let expected = covariance(g, h) / (covariance(g, g) * covariance(h, h)).sqrt();
+                assert!((result[h] - expected).abs() < 1e-12, "{g} {h}: {} instead of {expected}", result[h]);
+            }
         }
     }
 }

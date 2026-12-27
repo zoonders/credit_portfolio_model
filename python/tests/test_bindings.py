@@ -227,6 +227,16 @@ def test_factor_contributions(sample):
         sim.factor_contributions(0.99, max_trials=0)
 
 
+def test_risk_group_contributions(sample):
+    sim = sample.simulate(100_000, seed=1)
+    group = sim.risk_group_contributions(0.99)
+    split, baseline, _ = sim.factor_contributions(0.99)
+    assert group.shape == (12,)
+    assert 0 < group.sum() < sim.expected_shortfall(0.99) - baseline.sum() - split.sum()
+    with pytest.raises(ValueError, match="max_trials"):
+        sim.risk_group_contributions(0.99, max_trials=0)
+
+
 def test_incremental_value_at_risk_can_be_stopped():
     sim = cpm.Portfolio.synthetic().simulate(300_000)
     shares = []
@@ -333,3 +343,17 @@ def test_invalid_simulation(sample):
     for f in (sim.value_at_risk, sim.expected_shortfall, sim.es_contributions, sim.incremental_value_at_risk):
         with pytest.raises(ValueError, match="level"):
             f(1.0)
+
+
+def test_risk_group_correlation(sample):
+    assert sample.risk_group_ids == sorted(set(sample.borrower_risk_group))
+    matrix = np.array([sample.risk_group_correlation(g) for g in sample.risk_group_ids])
+    np.testing.assert_allclose(matrix, matrix.T, atol=1e-12)
+    np.testing.assert_array_equal(np.diag(matrix), 1)
+    # Groups of one borrower have the correlation of the borrowers
+    clients = {g: sample.borrower_ids[sample.borrower_risk_group.index(g)] for g in ("RG_B", "RG_D")}
+    a, b = clients.values()
+    expected = sample.asset_correlation(a)[sample.borrower_ids.index(b)]
+    assert matrix[sample.risk_group_ids.index("RG_B"), sample.risk_group_ids.index("RG_D")] == pytest.approx(expected)
+    with pytest.raises(ValueError, match="unknown risk group X"):
+        sample.risk_group_correlation("X")
